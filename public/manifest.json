@@ -1,0 +1,65 @@
+{
+  "manifest_version": 3,
+  "name": "知网文献采集器 - 题录摘要与引文网络助手",
+  "version": "0.1.0",
+  "description": "自动同步知网勾选文献，整合外部导出题录，限速批量获取摘要、关键词与完整参考文献列表。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "sidePanel",
+    "tabs",
+    "alarms",
+    "notifications"
+  ],
+  "host_permissions": [
+    "*://*.cnki.net/*"
+  ],
+  "action": {
+    "default_title": "打开知网文献采集台",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "src/sidepanel/index.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.cnki.net/kns8*/*",
+        "*://*.cnki.net/kns/*"
+      ],
+      "js": ["content/search-watcher.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
+        "*://*.cnki.net/kcms2/*"
+      ],
+      "js": ["content/detail-net-tap.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.cnki.net/kcms2/*",
+        "*://*.cnki.net/KCMS/detail/*",
+        "*://*.cnki.net/verify/*"
+      ],
+      "js": ["content/detail-extractor.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ]
+}

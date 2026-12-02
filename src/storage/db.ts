@@ -1,0 +1,1092 @@
+import {
+  deleteDB,
+  openDB,
+  type DBSchema,
+  type IDBPDatabase,
+  type IDBPObjectStore,
+} from 'idb';
+import {
+  buildUid,
+  cleanTitleDisplay,
+  matchNormalizedTitle,
+  needsFetch,
+  normalizeForTitleMatch,
+  normalizeTitle,
+  recomputeRecordStatus,
+} from '../shared/normalize';
+import {
+  SYNC_CHANNEL_NAME,
+  type CheckedRowSummary,
+  type ConfirmableSlot,
+  type DataSourceTag,
+  type HarvestedDetailPayload,
+  type KnownBadgeInfo,
+  type KnownStatusQueryItem,
+  type PaperRecord,
+  type PaperStatus,
+  type PartialPaperInput,
+  type QueueStats,
+  type ReferenceItem,
+  type SyncBroadcastEvent,
+  type TargetMode,
+} from '../shared/types';
+
+interface HarvesterDBSchema extends DBSchema {
+  papers: {
+    key: string;
+    value: PaperRecord;
+    indexes: {
+      by_filename: string;
+      by_doi: string;
+      by_normKey: string;
+      by_status: PaperStatus;
+      by_updatedAt: number;
+    };
+  };
+}
+
+const DB_VERSION = 1;
+const STORE_NAME = 'papers' as const;
+
+const SOURCE_PRIORITY: Record<DataSourceTag, number> = {
+  cnki_checkbox: 1,
+  external_import: 2,
+  cnki_detail: 3,
+};
+
+let currentDbName = 'cnki_harvester_db';
+let dbPromise: Promise<IDBPDatabase<HarvesterDBSchema>> | null = null;
+let lastMonotonicTs = 0;
+
+function nowMs(): number {
+  const now = Date.now();
+  lastMonotonicTs = now > lastMonotonicTs ? now : lastMonotonicTs + 1;
+  return lastMonotonicTs;
+}
+
+function getDb(): Promise<IDBPDatabase<HarvesterDBSchema>> {
+  if (!dbPromise) {
+    const dbName = currentDbName;
+    dbPromise = openDB<HarvesterDBSchema>(dbName, DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const store = db.createObjectStore(STORE_NAME, { keyPath: 'uid' });
+          store.createIndex('by_filename', 'cnkiFilename', { unique: false });
+          store.createIndex('by_doi', 'doi', { unique: false });
+          store.createIndex('by_normKey', 'normKey', { unique: false });
+          store.createIndex('by_status', 'status', { unique: false });
+          store.createIndex('by_updatedAt', 'updatedAt', { unique: false });
+        }
+      },
+    });
+  }
+  return dbPromise;
+}
+
+export function setDatabaseNameForTest(name: string): void {
+  if (dbPromise) {
+    const prev = dbPromise;
+    dbPromise = null;
+    void prev.then((db) => db.close()).catch(() => {});
+  }
+  currentDbName = name;
+}
+
+export async function resetDatabaseForTest(): Promise<void> {
+  if (dbPromise) {
+    const db = await dbPromise;
+    db.close();
+    dbPromise = null;
+  }
+  await deleteDB(currentDbName);
+}
+
+export function emitSyncEvent(type: 'DB_CHANGED' | 'STATE_CHANGED'): void {
+  if (typeof BroadcastChannel === 'undefined') {
+    return;
+  }
+  try {
+    const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    const event: SyncBroadcastEvent = { type, timestamp: Date.now() };
+    ch.postMessage(event);
+    ch.close();
+  } catch {
+    // Ignore broadcast failures in restricted contexts
+  }
+}
+
+function normalizeDoi(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+    .replace(/^doi\s*:\s*/i, '')
+    .trim()
+    .toLowerCase();
+}
+
+function cleanStringArray(arr: string[] | undefined): string[] {
+  if (!arr || arr.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    const trimmed = item.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function getMaxSourcePriority(sources: DataSourceTag[]): number {
+  let max = 0;
+  for (const src of sources) {
+    const p = SOURCE_PRIORITY[src] ?? 0;
+    if (p > max) max = p;
+  }
+  return max;
+}
+
+function mergeString(
+  existingVal: string,
+  incomingVal: string | undefined,
+  canOverwrite: boolean,
+): string {
+  const next = (incomingVal ?? '').trim();
+  if (!next) return existingVal;
+  if (!existingVal.trim() || canOverwrite) return next;
+  return existingVal;
+}
+
+function mergeStringArray(
+  existingArr: string[],
+  incomingArr: string[] | undefined,
+  canOverwrite: boolean,
+): string[] {
+  const next = cleanStringArray(incomingArr);
+  if (next.length === 0) return existingArr;
+  if (existingArr.length === 0 || canOverwrite) return next;
+  return existingArr;
+}
+
+function mergeDetailUrl(
+  existingUrl: string,
+  incomingUrl: string | undefined,
+  canOverwrite: boolean,
+): string {
+  const existing = existingUrl.trim();
+  const next = (incomingUrl ?? '').trim();
+  if (!next) return existing;
+  if (!existing) return next;
+  // Never let a static non-/kcms URL clobber a live CNKI /kcms detail URL
+  const existingIsKcms = /\/kcms\d*\//i.test(existing);
+  const nextIsKcms = /\/kcms\d*\//i.test(next);
+  if (existingIsKcms && !nextIsKcms) {
+    return existing;
+  }
+  return canOverwrite || (!existingIsKcms && nextIsKcms) ? next : existing;
+}
+
+function mergeReferences(
+  existingRefs: ReferenceItem[] | null,
+  incomingRefs: ReferenceItem[] | null | undefined,
+  incomingSource: DataSourceTag,
+  canOverwrite: boolean,
+): ReferenceItem[] | null {
+  if (incomingRefs === undefined || incomingRefs === null) {
+    return existingRefs;
+  }
+  if (incomingSource === 'cnki_detail') {
+    return [...incomingRefs];
+  }
+  if (incomingSource === 'external_import') {
+    // Database exports (CSSCI / RIS / JSON) with non-empty references always upgrade/overwrite
+    if (incomingRefs.length > 0) {
+      return [...incomingRefs];
+    }
+    if (existingRefs === null || existingRefs.length === 0) {
+      return [];
+    }
+    return existingRefs;
+  }
+  if (existingRefs === null) {
+    return [...incomingRefs];
+  }
+  if (existingRefs.length > incomingRefs.length) {
+    return existingRefs;
+  }
+  if (incomingRefs.length > existingRefs.length || canOverwrite) {
+    return [...incomingRefs];
+  }
+  return existingRefs;
+}
+
+function mergeDataSources(
+  existing: DataSourceTag[],
+  incoming: DataSourceTag,
+): DataSourceTag[] {
+  if (existing.includes(incoming)) {
+    return [...existing];
+  }
+  return [...existing, incoming];
+}
+
+function mergeConfirmedEmptyFields(
+  existing: ConfirmableSlot[] | undefined,
+  incoming: ConfirmableSlot[] | undefined,
+  recordState: {
+    abstract: string;
+    keywords: string[];
+    references: ReferenceItem[] | null;
+  },
+): ConfirmableSlot[] | undefined {
+  const set = new Set<ConfirmableSlot>([
+    ...(existing ?? []),
+    ...(incoming ?? []),
+  ]);
+  if (recordState.abstract.trim()) set.delete('abstract');
+  if (recordState.keywords.length > 0) set.delete('keywords');
+  if (recordState.references !== null && recordState.references.length > 0) {
+    set.delete('references');
+  }
+  return set.size > 0 ? Array.from(set) : undefined;
+}
+
+function createRecordFromInput(
+  input: PartialPaperInput,
+  source: DataSourceTag,
+  timestamp: number,
+): PaperRecord {
+  const title = cleanTitleDisplay(input.title ?? '');
+  const normKey = normalizeTitle(title);
+  const cnkiFilename = (input.cnkiFilename ?? '').trim();
+  const uid = buildUid(cnkiFilename, normKey);
+
+  const abstract = (input.abstract ?? '').trim();
+  const keywords = cleanStringArray(input.keywords);
+  const references =
+    input.references === undefined || input.references === null
+      ? null
+      : [...input.references];
+
+  const rec: PaperRecord = {
+    uid,
+    normKey,
+    cnkiFilename,
+    cnkiDbname: (input.cnkiDbname ?? '').trim(),
+    cnkiDbcode: (input.cnkiDbcode ?? '').trim(),
+    cnkiExportId: (input.cnkiExportId ?? '').trim(),
+    detailUrl: (input.detailUrl ?? '').trim(),
+    itemType: (input.itemType ?? '').trim(),
+    title,
+    authors: cleanStringArray(input.authors),
+    year: (input.year ?? '').trim(),
+    publishDate: (input.publishDate ?? '').trim(),
+    source: (input.source ?? '').trim(),
+    volume: (input.volume ?? '').trim(),
+    issue: (input.issue ?? '').trim(),
+    pages: (input.pages ?? '').trim(),
+    doi: normalizeDoi(input.doi),
+    issn: (input.issn ?? '').trim(),
+    fund: (input.fund ?? '').trim(),
+    abstract,
+    keywords,
+    citationCount: (input.citationCount ?? '').trim(),
+    downloadCount: (input.downloadCount ?? '').trim(),
+    references,
+    status: 'pending',
+    dataSources: [source],
+    retryCount: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  if (input.englishTitle?.trim()) {
+    rec.englishTitle = input.englishTitle.trim();
+  }
+  const inst = cleanStringArray(input.institutions);
+  if (inst.length > 0) {
+    rec.institutions = inst;
+  }
+  if (input.clcCode?.trim()) {
+    rec.clcCode = input.clcCode.trim();
+  }
+  if (input.referenceTotalCount !== undefined) {
+    rec.referenceTotalCount = input.referenceTotalCount;
+  }
+  const confirmed = mergeConfirmedEmptyFields(undefined, input.confirmedEmptyFields, {
+    abstract,
+    keywords,
+    references,
+  });
+  if (confirmed) {
+    rec.confirmedEmptyFields = confirmed;
+  }
+  return rec;
+}
+
+function mergeIntoExisting(
+  existing: PaperRecord,
+  input: PartialPaperInput,
+  incomingSource: DataSourceTag,
+  timestamp: number,
+): PaperRecord {
+  const existingMaxPriority = getMaxSourcePriority(existing.dataSources);
+  const incomingPriority = SOURCE_PRIORITY[incomingSource];
+  // External database imports (CSSCI / CNKI custom / RIS / JSON) can overwrite
+  // completed ('done'), failed ('failed'), or scraped ('cnki_detail' / 'cnki_checkbox')
+  // records with higher-quality non-empty fields, then re-evaluate status.
+  const canOverwrite =
+    incomingSource === 'cnki_detail' ||
+    incomingPriority > existingMaxPriority ||
+    (incomingSource === 'external_import' &&
+      (existing.status === 'done' ||
+        existing.status === 'failed' ||
+        existing.dataSources.includes('cnki_detail')));
+
+  const cleanedTitle = input.title ? cleanTitleDisplay(input.title) : '';
+  const mergedTitle = mergeString(existing.title, cleanedTitle, canOverwrite);
+  const mergedNormKey = normalizeTitle(mergedTitle) || existing.normKey;
+  const mergedFilename = mergeString(
+    existing.cnkiFilename,
+    input.cnkiFilename,
+    canOverwrite,
+  );
+  const mergedDoi = mergeString(
+    existing.doi,
+    normalizeDoi(input.doi),
+    canOverwrite,
+  );
+  const mergedRefs = mergeReferences(
+    existing.references,
+    input.references,
+    incomingSource,
+    canOverwrite,
+  );
+
+  // Upgrade primary key seamlessly from norm:... to cnki:... when cnkiFilename arrives
+  const upgradedUid =
+    existing.uid.startsWith('norm:') && mergedFilename
+      ? buildUid(mergedFilename, mergedNormKey)
+      : existing.uid;
+
+  const mergedAbstract = mergeString(existing.abstract, input.abstract, canOverwrite);
+  const mergedKeywords = mergeStringArray(existing.keywords, input.keywords, canOverwrite);
+  const mergedEnglishTitle = mergeString(
+    existing.englishTitle ?? '',
+    input.englishTitle,
+    canOverwrite,
+  );
+  const mergedInstitutions = mergeStringArray(
+    existing.institutions ?? [],
+    input.institutions,
+    canOverwrite,
+  );
+  const mergedClcCode = mergeString(
+    existing.clcCode ?? '',
+    input.clcCode,
+    canOverwrite,
+  );
+
+  const merged: PaperRecord = {
+    ...existing,
+    uid: upgradedUid,
+    normKey: mergedNormKey,
+    cnkiFilename: mergedFilename,
+    cnkiDbname: mergeString(existing.cnkiDbname, input.cnkiDbname, canOverwrite),
+    cnkiDbcode: mergeString(existing.cnkiDbcode, input.cnkiDbcode, canOverwrite),
+    cnkiExportId: mergeString(
+      existing.cnkiExportId,
+      input.cnkiExportId,
+      canOverwrite,
+    ),
+    detailUrl: mergeDetailUrl(existing.detailUrl, input.detailUrl, canOverwrite),
+    itemType: mergeString(existing.itemType, input.itemType, canOverwrite),
+    title: mergedTitle,
+    authors: mergeStringArray(existing.authors, input.authors, canOverwrite),
+    year: mergeString(existing.year, input.year, canOverwrite),
+    publishDate: mergeString(
+      existing.publishDate,
+      input.publishDate,
+      canOverwrite,
+    ),
+    source: mergeString(existing.source, input.source, canOverwrite),
+    volume: mergeString(existing.volume, input.volume, canOverwrite),
+    issue: mergeString(existing.issue, input.issue, canOverwrite),
+    pages: mergeString(existing.pages, input.pages, canOverwrite),
+    doi: mergedDoi,
+    issn: mergeString(existing.issn, input.issn, canOverwrite),
+    fund: mergeString(existing.fund, input.fund, canOverwrite),
+    abstract: mergedAbstract,
+    keywords: mergedKeywords,
+    citationCount: mergeString(
+      existing.citationCount,
+      input.citationCount,
+      canOverwrite,
+    ),
+    downloadCount: mergeString(
+      existing.downloadCount,
+      input.downloadCount,
+      canOverwrite,
+    ),
+    references: mergedRefs,
+    dataSources: mergeDataSources(existing.dataSources, incomingSource),
+    updatedAt: timestamp,
+  };
+
+  if (mergedEnglishTitle) {
+    merged.englishTitle = mergedEnglishTitle;
+  }
+  if (mergedInstitutions.length > 0) {
+    merged.institutions = mergedInstitutions;
+  }
+  if (mergedClcCode) {
+    merged.clcCode = mergedClcCode;
+  }
+
+  const mergedConfirmed = mergeConfirmedEmptyFields(
+    existing.confirmedEmptyFields,
+    input.confirmedEmptyFields,
+    {
+      abstract: mergedAbstract,
+      keywords: mergedKeywords,
+      references: mergedRefs,
+    },
+  );
+  if (mergedConfirmed) {
+    merged.confirmedEmptyFields = mergedConfirmed;
+  } else {
+    delete merged.confirmedEmptyFields;
+  }
+
+  if (input.referenceTotalCount !== undefined) {
+    if (
+      existing.referenceTotalCount === undefined ||
+      incomingSource === 'cnki_detail' ||
+      (mergedRefs !== null && mergedRefs !== existing.references)
+    ) {
+      merged.referenceTotalCount = input.referenceTotalCount;
+    }
+  } else if (
+    incomingSource === 'external_import' &&
+    mergedRefs !== null &&
+    mergedRefs !== existing.references
+  ) {
+    merged.referenceTotalCount = mergedRefs.length;
+  }
+
+  // If an external import updated a previously failed record, clear error state
+  // so recomputeRecordStatus can promote it cleanly to 'done' or 'partial'
+  if (incomingSource === 'external_import' && existing.status === 'failed') {
+    merged.status = 'pending';
+    delete merged.errorMsg;
+  }
+
+  return merged;
+}
+
+type PaperStore<Mode extends IDBTransactionMode> = IDBPObjectStore<
+  HarvesterDBSchema,
+  ['papers'],
+  'papers',
+  Mode
+>;
+
+async function findExistingInStore<Mode extends IDBTransactionMode>(
+  store: PaperStore<Mode>,
+  cnkiFilename: string,
+  doi: string,
+  normKey: string,
+  rawTitle?: string,
+): Promise<PaperRecord | undefined> {
+  const cleanFn = cnkiFilename.trim();
+  if (cleanFn) {
+    const byCanonicalUid = await store.get(buildUid(cleanFn, ''));
+    if (byCanonicalUid) return byCanonicalUid;
+    const byFnIndex = await store.index('by_filename').get(cleanFn);
+    if (byFnIndex) return byFnIndex;
+  }
+
+  const cleanDoi = normalizeDoi(doi);
+  if (cleanDoi) {
+    const byDoi = await store.index('by_doi').get(cleanDoi);
+    if (byDoi) return byDoi;
+  }
+
+  if (normKey) {
+    const byNorm = await store.index('by_normKey').get(normKey);
+    if (byNorm) return byNorm;
+  }
+
+  // Fuzzy title match fallback using Myers(1999) edit distance + edit-script shape discrimination
+  const targetMatchKey = normalizeForTitleMatch(rawTitle || normKey);
+  if (targetMatchKey) {
+    const allRecords = await store.getAll();
+    for (const rec of allRecords) {
+      const recMatchKey = normalizeForTitleMatch(rec.title);
+      if (recMatchKey && matchNormalizedTitle(targetMatchKey, recMatchKey)) {
+        return rec;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function computeStatsFromList(records: PaperRecord[]): QueueStats {
+  const stats: QueueStats = {
+    total: records.length,
+    pending: 0,
+    partial: 0,
+    fetching: 0,
+    done: 0,
+    failed: 0,
+  };
+  for (const rec of records) {
+    stats[rec.status] += 1;
+  }
+  return stats;
+}
+
+async function upsertPaperInStore(
+  store: PaperStore<'readwrite'>,
+  input: PartialPaperInput,
+  source: DataSourceTag,
+  mode: TargetMode,
+): Promise<{ record: PaperRecord; isNew: boolean } | null> {
+  const cleanFn = (input.cnkiFilename ?? '').trim();
+  const cleanDoi = normalizeDoi(input.doi);
+  const normKey = normalizeTitle(input.title ?? '');
+  if (!cleanFn && !cleanDoi && !normKey) {
+    return null;
+  }
+
+  const timestamp = nowMs();
+  const existing = await findExistingInStore(
+    store,
+    cleanFn,
+    cleanDoi,
+    normKey,
+    input.title,
+  );
+
+  if (!existing) {
+    const created = createRecordFromInput(input, source, timestamp);
+    const finalized = recomputeRecordStatus(created, mode);
+    await store.put(finalized);
+    return { record: finalized, isNew: true };
+  }
+
+  const merged = mergeIntoExisting(existing, input, source, timestamp);
+  const finalized = recomputeRecordStatus(merged, mode);
+
+  if (finalized.uid !== existing.uid) {
+    await store.delete(existing.uid);
+  }
+  await store.put(finalized);
+  return { record: finalized, isNew: false };
+}
+
+export async function upsertCheckedSummaries(
+  items: CheckedRowSummary[],
+  mode: TargetMode,
+): Promise<QueueStats> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  let changed = false;
+
+  for (const item of items) {
+    const input: PartialPaperInput = {
+      title: item.title,
+      detailUrl: item.detailUrl,
+      cnkiExportId: item.cnkiExportId,
+      cnkiFilename: item.cnkiFilename,
+      cnkiDbname: item.cnkiDbname,
+      cnkiDbcode: item.cnkiDbcode,
+      authors: item.authors,
+      source: item.source,
+      year: item.year,
+      publishDate: item.publishDate,
+      citationCount: item.citationCount,
+      downloadCount: item.downloadCount,
+      itemType: item.itemType,
+    };
+    const res = await upsertPaperInStore(tx.store, input, 'cnki_checkbox', mode);
+    if (res) {
+      changed = true;
+    }
+  }
+
+  const all = await tx.store.getAll();
+  await tx.done;
+
+  if (changed) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return computeStatsFromList(all);
+}
+
+/**
+ * IRON LAW: Only delete when matched record has status === 'pending'
+ * AND dataSources consists exclusively of ['cnki_checkbox'].
+ */
+export async function removePendingIfPureCheckbox(
+  cnkiFilename: string,
+  title: string,
+): Promise<boolean> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const normKey = normalizeTitle(title);
+  const existing = await findExistingInStore(
+    tx.store,
+    cnkiFilename,
+    '',
+    normKey,
+    title,
+  );
+
+  if (!existing) {
+    await tx.done;
+    return false;
+  }
+
+  const isPureCheckbox =
+    existing.dataSources.length === 1 &&
+    existing.dataSources[0] === 'cnki_checkbox';
+
+  if (existing.status === 'pending' && isPureCheckbox) {
+    await tx.store.delete(existing.uid);
+    await tx.done;
+    emitSyncEvent('DB_CHANGED');
+    return true;
+  }
+
+  await tx.done;
+  return false;
+}
+
+export async function queryKnownStatuses(
+  queries: KnownStatusQueryItem[],
+): Promise<Record<string, KnownBadgeInfo>> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readonly');
+  const result: Record<string, KnownBadgeInfo> = {};
+
+  for (const query of queries) {
+    const normKey = normalizeTitle(query.title);
+    const existing = await findExistingInStore(
+      tx.store,
+      query.cnkiFilename,
+      '',
+      normKey,
+      query.title,
+    );
+    if (existing) {
+      result[query.rowId] = {
+        uid: existing.uid,
+        status: existing.status,
+        refCount: existing.references === null ? null : existing.references.length,
+      };
+    }
+  }
+
+  await tx.done;
+  return result;
+}
+
+export interface MergeImportOptions {
+  /** When true, only update records already in IndexedDB and discard unmatched inputs */
+  updateExistingOnly?: boolean;
+}
+
+export async function mergeImportedPapers(
+  inputs: PartialPaperInput[],
+  mode: TargetMode,
+  options?: MergeImportOptions,
+): Promise<{
+  merged: number;
+  inserted: number;
+  skippedDone: number;
+  ignoredUnmatched: number;
+}> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const updateExistingOnly = options?.updateExistingOnly ?? false;
+
+  let merged = 0;
+  let inserted = 0;
+  let skippedDone = 0;
+  let ignoredUnmatched = 0;
+
+  for (const input of inputs) {
+    if (updateExistingOnly) {
+      const cleanFn = (input.cnkiFilename ?? '').trim();
+      const cleanDoi = normalizeDoi(input.doi);
+      const normKey = normalizeTitle(input.title ?? '');
+      if (!cleanFn && !cleanDoi && !normKey) {
+        continue;
+      }
+      const existing = await findExistingInStore(
+        tx.store,
+        cleanFn,
+        cleanDoi,
+        normKey,
+        input.title,
+      );
+      if (!existing) {
+        ignoredUnmatched += 1;
+        continue;
+      }
+    }
+
+    const res = await upsertPaperInStore(
+      tx.store,
+      input,
+      'external_import',
+      mode,
+    );
+    if (!res) continue;
+
+    if (res.isNew) {
+      inserted += 1;
+    } else {
+      merged += 1;
+    }
+    if (res.record.status === 'done') {
+      skippedDone += 1;
+    }
+  }
+
+  await tx.done;
+  if (inserted > 0 || merged > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return { merged, inserted, skippedDone, ignoredUnmatched };
+}
+
+/**
+ * Priority queue selector:
+ * 1. Retried-from-error papers FIRST (retryCount > 0, so re-fetching starts from errors)
+ * 2. 'partial' records SECOND (already have imported slots, closest to completion)
+ * 3. 'pending' records THIRD (untouched checkbox entries)
+ * Within each tier, preserves chronological creation order (createdAt ascending).
+ */
+export async function getNextPendingPaper(
+  mode: TargetMode,
+): Promise<PaperRecord | null> {
+  const db = await getDb();
+  const [partials, pendings] = await Promise.all([
+    db.getAllFromIndex(STORE_NAME, 'by_status', 'partial'),
+    db.getAllFromIndex(STORE_NAME, 'by_status', 'pending'),
+  ]);
+
+  const byCreatedAsc = (a: PaperRecord, b: PaperRecord) =>
+    a.createdAt - b.createdAt || a.uid.localeCompare(b.uid);
+
+  const eligible = [...partials, ...pendings].filter((rec) =>
+    needsFetch(rec, mode),
+  );
+
+  // Tier 1: Retried errors (partial retried first, then pending retried)
+  const retried = eligible
+    .filter((rec) => rec.retryCount > 0)
+    .sort((a, b) => {
+      const aRank = a.status === 'partial' ? 0 : 1;
+      const bRank = b.status === 'partial' ? 0 : 1;
+      return aRank - bRank || byCreatedAsc(a, b);
+    });
+  if (retried.length > 0) {
+    return retried[0];
+  }
+
+  // Tier 2: Partial records
+  const regularPartials = eligible
+    .filter((rec) => rec.status === 'partial')
+    .sort(byCreatedAsc);
+  if (regularPartials.length > 0) {
+    return regularPartials[0];
+  }
+
+  // Tier 3: Untouched pending records
+  const regularPendings = eligible
+    .filter((rec) => rec.status === 'pending')
+    .sort(byCreatedAsc);
+  return regularPendings[0] ?? null;
+}
+
+export async function markPaperFetching(uid: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const existing = await tx.store.get(uid);
+  if (existing) {
+    const updated: PaperRecord = {
+      ...existing,
+      status: 'fetching',
+      updatedAt: nowMs(),
+    };
+    delete updated.errorMsg;
+    await tx.store.put(updated);
+    await tx.done;
+    emitSyncEvent('DB_CHANGED');
+    return;
+  }
+  await tx.done;
+}
+
+export async function applyHarvestSuccess(
+  uid: string,
+  detail: HarvestedDetailPayload,
+  mode: TargetMode,
+): Promise<PaperRecord> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const timestamp = nowMs();
+
+  const confirmedFromDetail: ConfirmableSlot[] = [
+    ...(detail.confirmedEmptyFields ?? []),
+  ];
+  if (!detail.abstract.trim()) {
+    confirmedFromDetail.push('abstract');
+  }
+  if (detail.keywords.length === 0) {
+    confirmedFromDetail.push('keywords');
+  }
+  if (detail.references !== null && detail.references.length === 0) {
+    confirmedFromDetail.push('references');
+  }
+
+  const incoming: PartialPaperInput = {
+    detailUrl: detail.detailUrl,
+    cnkiFilename: detail.cnkiFilename,
+    cnkiDbname: detail.cnkiDbname,
+    cnkiDbcode: detail.cnkiDbcode,
+    cnkiExportId: detail.cnkiExportId,
+    itemType: detail.itemType,
+    title: detail.title,
+    authors: detail.authors,
+    year: detail.year,
+    publishDate: detail.publishDate,
+    source: detail.source,
+    volume: detail.volume,
+    issue: detail.issue,
+    pages: detail.pages,
+    doi: detail.doi,
+    issn: detail.issn,
+    fund: detail.fund,
+    abstract: detail.abstract,
+    keywords: detail.keywords,
+    citationCount: detail.citationCount,
+    references: detail.references === null ? null : [...detail.references],
+    referenceTotalCount: detail.referenceTotalCount,
+    confirmedEmptyFields: confirmedFromDetail,
+  };
+
+  let existing = await tx.store.get(uid);
+  if (!existing) {
+    existing = await findExistingInStore(
+      tx.store,
+      detail.cnkiFilename,
+      detail.doi,
+      normalizeTitle(detail.title),
+      detail.title,
+    );
+  }
+
+  let merged: PaperRecord;
+  if (existing) {
+    merged = mergeIntoExisting(existing, incoming, 'cnki_detail', timestamp);
+    if (merged.uid !== existing.uid) {
+      // If a record already exists at the upgraded cnki:... key, fold its data first
+      const collision = await tx.store.get(merged.uid);
+      if (collision) {
+        const folded = mergeIntoExisting(
+          collision,
+          {
+            title: existing.title,
+            authors: existing.authors,
+            year: existing.year,
+            publishDate: existing.publishDate,
+            source: existing.source,
+            volume: existing.volume,
+            issue: existing.issue,
+            pages: existing.pages,
+            doi: existing.doi,
+            issn: existing.issn,
+            fund: existing.fund,
+            abstract: existing.abstract,
+            keywords: existing.keywords,
+            citationCount: existing.citationCount,
+            downloadCount: existing.downloadCount,
+            references: existing.references,
+            referenceTotalCount: existing.referenceTotalCount,
+          },
+          'external_import',
+          timestamp,
+        );
+        merged = mergeIntoExisting(folded, incoming, 'cnki_detail', timestamp);
+        for (const ds of existing.dataSources) {
+          if (!merged.dataSources.includes(ds)) {
+            merged.dataSources.push(ds);
+          }
+        }
+      }
+      await tx.store.delete(existing.uid);
+    }
+  } else {
+    merged = createRecordFromInput(incoming, 'cnki_detail', timestamp);
+  }
+
+  merged.status = 'pending';
+  delete merged.errorMsg;
+  const finalized = recomputeRecordStatus(merged, mode);
+
+  await tx.store.put(finalized);
+  await tx.done;
+  emitSyncEvent('DB_CHANGED');
+  return finalized;
+}
+
+export async function applyHarvestFailure(
+  uid: string,
+  errorMsg: string,
+): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const existing = await tx.store.get(uid);
+  if (existing) {
+    const updated: PaperRecord = {
+      ...existing,
+      status: 'failed',
+      retryCount: existing.retryCount + 1,
+      errorMsg,
+      updatedAt: nowMs(),
+    };
+    await tx.store.put(updated);
+    await tx.done;
+    emitSyncEvent('DB_CHANGED');
+    return;
+  }
+  await tx.done;
+}
+
+export async function listAllPapers(): Promise<PaperRecord[]> {
+  const db = await getDb();
+  const all = await db.getAll(STORE_NAME);
+  return all.sort(
+    (a, b) => a.createdAt - b.createdAt || a.uid.localeCompare(b.uid),
+  );
+}
+
+export async function getQueueStats(): Promise<QueueStats> {
+  const db = await getDb();
+  const all = await db.getAll(STORE_NAME);
+  return computeStatsFromList(all);
+}
+
+export async function recomputeAllStatuses(
+  mode: TargetMode,
+): Promise<QueueStats> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const all = await tx.store.getAll();
+  const finalizedList: PaperRecord[] = [];
+  let changed = false;
+
+  for (const rec of all) {
+    const next = recomputeRecordStatus(rec, mode);
+    if (next.status !== rec.status || next.errorMsg !== rec.errorMsg) {
+      next.updatedAt = nowMs();
+      await tx.store.put(next);
+      changed = true;
+    }
+    finalizedList.push(next);
+  }
+
+  await tx.done;
+  if (changed) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return computeStatsFromList(finalizedList);
+}
+
+export async function retryFailedPapers(mode: TargetMode): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const failed = await tx.store.index('by_status').getAll('failed');
+  let count = 0;
+
+  for (const rec of failed) {
+    const resetRec: PaperRecord = {
+      ...rec,
+      status: 'pending',
+      updatedAt: nowMs(),
+    };
+    delete resetRec.errorMsg;
+    const finalized = recomputeRecordStatus(resetRec, mode);
+    await tx.store.put(finalized);
+    count += 1;
+  }
+
+  await tx.done;
+  if (count > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return count;
+}
+
+export async function deletePaper(uid: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  await tx.store.delete(uid);
+  await tx.done;
+  emitSyncEvent('DB_CHANGED');
+}
+
+export async function clearPapers(scope: 'done' | 'all'): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  let count = 0;
+
+  if (scope === 'all') {
+    count = await tx.store.count();
+    await tx.store.clear();
+  } else {
+    const doneKeys = await tx.store.index('by_status').getAllKeys('done');
+    count = doneKeys.length;
+    for (const key of doneKeys) {
+      await tx.store.delete(key);
+    }
+  }
+
+  await tx.done;
+  if (count > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return count;
+}
+
+export async function resetStuckFetchingToPending(
+  mode: TargetMode = 'full',
+): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const stuck = await tx.store.index('by_status').getAll('fetching');
+  let count = 0;
+
+  for (const rec of stuck) {
+    const resetBase: PaperRecord = {
+      ...rec,
+      status: 'pending',
+      updatedAt: nowMs(),
+    };
+    const updated = recomputeRecordStatus(resetBase, mode);
+    await tx.store.put(updated);
+    count += 1;
+  }
+
+  await tx.done;
+  if (count > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return count;
+}
