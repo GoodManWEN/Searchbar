@@ -7,7 +7,7 @@ const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
 const errors = [];
 if (m.manifest_version !== 3) errors.push('manifest_version !== 3');
-for (const perm of ['storage', 'unlimitedStorage', 'sidePanel', 'tabs', 'alarms']) {
+for (const perm of ['storage', 'unlimitedStorage', 'sidePanel', 'tabs', 'alarms', 'notifications', 'downloads']) {
   if (!m.permissions?.includes(perm)) errors.push(`Missing permission: ${perm}`);
 }
 

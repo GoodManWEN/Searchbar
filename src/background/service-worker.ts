@@ -5,32 +5,43 @@ import {
   STORAGE_KEY_CONFIG,
   STORAGE_KEY_STATE,
   WATCHDOG_ALARM_NAME,
+  type ActiveJobKind,
   type CheckedRowSummary,
   type CrawlerConfig,
   type CrawlerRuntimeState,
+  type DownloadTaskRecord,
   type ExtRequest,
   type HarvestedDetailPayload,
   type HarvestOutcome,
   type KnownBadgeInfo,
   type KnownStatusQueryItem,
   type PaperRecord,
+  type PdfDownloadTriggerOutcome,
   type QueueStats,
   type TargetMode,
+  type TitleIndexEntry,
+  type TitleIndexImportSummary,
   type TitleSearchLookupOutcome,
 } from '../shared/types';
 import {
   applyHarvestFailure,
   applyHarvestSuccess,
   emitSyncEvent,
+  getNextPendingDownloadTask,
   getNextPendingPaper,
   getQueueStats,
+  lookupTitleIndex,
   markPaperFetching,
   queryKnownStatuses,
   recomputeAllStatuses,
   removePendingIfPureCheckbox,
   resetStuckFetchingToPending,
+  retryFailedDownloadTasks,
   retryFailedPapers,
+  updateDownloadTaskResult,
   upsertCheckedSummaries,
+  upsertTitleIndexEntries,
+  type TitleIndexUpsertInput,
 } from '../storage/db';
 
 const DEFAULT_TAB_LOAD_TIMEOUT_MS = 25_000;
@@ -96,6 +107,27 @@ export interface ChromeNotificationsLike {
   ): Promise<string | void> | void;
   clear(notificationId: string): Promise<boolean | void> | void;
   onClicked?: ChromeEventLike<(notificationId: string) => void>;
+}
+
+export interface ChromeDownloadItemLike {
+  id: number;
+  url?: string;
+  finalUrl?: string;
+  filename?: string;
+  mime?: string;
+  state?: string;
+}
+
+export interface ChromeDownloadDeltaLike {
+  id: number;
+  state?: { previous?: string; current?: string };
+  filename?: { previous?: string; current?: string };
+  error?: { previous?: string; current?: string };
+}
+
+export interface ChromeDownloadsLike {
+  onCreated: ChromeEventLike<(item: ChromeDownloadItemLike) => void>;
+  onChanged: ChromeEventLike<(delta: ChromeDownloadDeltaLike) => void>;
 }
 
 export interface ChromeApi {
@@ -166,6 +198,7 @@ export interface ChromeApi {
   };
   sidePanel?: ChromeSidePanelLike;
   notifications?: ChromeNotificationsLike;
+  downloads?: ChromeDownloadsLike;
 }
 
 export interface HarvesterDbDeps {
@@ -193,6 +226,29 @@ export interface HarvesterDbDeps {
   recomputeAllStatuses: (mode: TargetMode) => Promise<QueueStats>;
   retryFailedPapers: (mode: TargetMode) => Promise<number>;
   resetStuckFetchingToPending: (mode?: TargetMode) => Promise<number>;
+  lookupTitleIndex: (title: string) => Promise<TitleIndexEntry | null>;
+  upsertTitleIndexEntries: (
+    inputs: TitleIndexUpsertInput[],
+    emitEvent?: boolean,
+  ) => Promise<TitleIndexImportSummary>;
+  getNextPendingDownloadTask: () => Promise<DownloadTaskRecord | null>;
+  updateDownloadTaskResult: (
+    id: string,
+    patch: Partial<
+      Pick<
+        DownloadTaskRecord,
+        | 'status'
+        | 'cnkiFilename'
+        | 'cnkiDbcode'
+        | 'cnkiDbname'
+        | 'detailUrl'
+        | 'fromIndex'
+        | 'downloadedFile'
+        | 'errorMsg'
+      >
+    >,
+  ) => Promise<DownloadTaskRecord | null>;
+  retryFailedDownloadTasks: () => Promise<number>;
 }
 
 export interface CoordinatorDeps {
@@ -202,6 +258,8 @@ export interface CoordinatorDeps {
   random?: () => number;
   now?: () => number;
   tabLoadTimeoutMs?: number;
+  downloadStartTimeoutMs?: number;
+  downloadCompleteTimeoutMs?: number;
   messageRetryDelayMs?: number;
   messageRetryAttempts?: number;
   watchdogDelayMinutes?: number;
@@ -226,6 +284,11 @@ const DEFAULT_DB_DEPS: HarvesterDbDeps = {
   recomputeAllStatuses,
   retryFailedPapers,
   resetStuckFetchingToPending,
+  lookupTitleIndex,
+  upsertTitleIndexEntries,
+  getNextPendingDownloadTask,
+  updateDownloadTaskResult,
+  retryFailedDownloadTasks,
 };
 
 function createAbortError(message = 'Operation aborted'): Error {
@@ -321,12 +384,38 @@ function normalizeConfig(
       ? merged.targetMode
       : DEFAULT_CRAWLER_CONFIG.targetMode;
 
+  const downloadMinDelayMs =
+    typeof merged.downloadMinDelayMs === 'number' &&
+    Number.isFinite(merged.downloadMinDelayMs)
+      ? Math.max(0, Math.floor(merged.downloadMinDelayMs))
+      : (DEFAULT_CRAWLER_CONFIG.downloadMinDelayMs ?? 4000);
+  const rawDlMax =
+    typeof merged.downloadMaxDelayMs === 'number' &&
+    Number.isFinite(merged.downloadMaxDelayMs)
+      ? Math.max(0, Math.floor(merged.downloadMaxDelayMs))
+      : (DEFAULT_CRAWLER_CONFIG.downloadMaxDelayMs ?? 8000);
+  const downloadMaxDelayMs = Math.max(downloadMinDelayMs, rawDlMax);
+  const downloadBatchCooldownEvery =
+    typeof merged.downloadBatchCooldownEvery === 'number' &&
+    Number.isFinite(merged.downloadBatchCooldownEvery)
+      ? Math.max(0, Math.floor(merged.downloadBatchCooldownEvery))
+      : (DEFAULT_CRAWLER_CONFIG.downloadBatchCooldownEvery ?? 15);
+  const downloadBatchCooldownMs =
+    typeof merged.downloadBatchCooldownMs === 'number' &&
+    Number.isFinite(merged.downloadBatchCooldownMs)
+      ? Math.max(0, Math.floor(merged.downloadBatchCooldownMs))
+      : (DEFAULT_CRAWLER_CONFIG.downloadBatchCooldownMs ?? 25000);
+
   return {
     minDelayMs,
     maxDelayMs,
     batchCooldownEvery,
     batchCooldownMs,
     targetMode,
+    downloadMinDelayMs,
+    downloadMaxDelayMs,
+    downloadBatchCooldownEvery,
+    downloadBatchCooldownMs,
   };
 }
 
@@ -353,8 +442,14 @@ function normalizeState(raw: unknown): CrawlerRuntimeState {
   const phase =
     obj.phase && validPhases.has(obj.phase) ? obj.phase : INITIAL_RUNTIME_STATE.phase;
 
+  const activeJob: ActiveJobKind =
+    obj.activeJob === 'crawl' || obj.activeJob === 'download' || obj.activeJob === 'none'
+      ? obj.activeJob
+      : 'none';
+
   return {
     phase,
+    activeJob,
     currentUid: typeof obj.currentUid === 'string' ? obj.currentUid : null,
     currentTitle: typeof obj.currentTitle === 'string' ? obj.currentTitle : null,
     processedInSession:
@@ -421,6 +516,18 @@ function isTitleLookupOutcome(value: unknown): value is TitleSearchLookupOutcome
   );
 }
 
+function isPdfTriggerOutcome(value: unknown): value is PdfDownloadTriggerOutcome {
+  if (!value || typeof value !== 'object') return false;
+  const outcome = (value as { outcome?: unknown }).outcome;
+  return (
+    outcome === 'CLICKED' ||
+    outcome === 'NO_PDF' ||
+    outcome === 'CAPTCHA_REQUIRED' ||
+    outcome === 'EXPIRED_OR_INVALID_URL' ||
+    outcome === 'PARSE_ERROR'
+  );
+}
+
 export class HarvesterCoordinator {
   private readonly chrome: ChromeApi;
   private readonly db: HarvesterDbDeps;
@@ -428,6 +535,8 @@ export class HarvesterCoordinator {
   private readonly randomFn: () => number;
   private readonly nowFn: () => number;
   private readonly tabLoadTimeoutMs: number;
+  private readonly downloadStartTimeoutMs: number;
+  private readonly downloadCompleteTimeoutMs: number;
   private readonly messageRetryDelayMs: number;
   private readonly messageRetryAttempts: number;
   private readonly watchdogDelayMinutes: number;
@@ -473,6 +582,8 @@ export class HarvesterCoordinator {
     this.randomFn = deps.random ?? Math.random;
     this.nowFn = deps.now ?? Date.now;
     this.tabLoadTimeoutMs = deps.tabLoadTimeoutMs ?? DEFAULT_TAB_LOAD_TIMEOUT_MS;
+    this.downloadStartTimeoutMs = deps.downloadStartTimeoutMs ?? 14_000;
+    this.downloadCompleteTimeoutMs = deps.downloadCompleteTimeoutMs ?? 60_000;
     this.messageRetryDelayMs =
       deps.messageRetryDelayMs ?? DEFAULT_MESSAGE_RETRY_DELAY_MS;
     this.messageRetryAttempts =
@@ -757,6 +868,34 @@ export class HarvesterCoordinator {
     try {
       await this.reloadFromStorage();
       if (this.state.phase === 'RUNNING' || this.state.phase === 'COOLDOWN') {
+        if (this.state.activeJob === 'download') {
+          const nextTask = await this.db.getNextPendingDownloadTask();
+          if (!nextTask) {
+            this.state = {
+              ...this.state,
+              phase: 'IDLE',
+              activeJob: 'none',
+              currentUid: null,
+              currentTitle: null,
+              nextFetchAt: null,
+              statusMessage: 'PDF 下载完成',
+            };
+            await this.persistState();
+            await this.clearWatchdog();
+            return;
+          }
+          this.state = {
+            ...this.state,
+            phase: 'RUNNING',
+            activeJob: 'download',
+            nextFetchAt: null,
+            statusMessage: '已从后台休眠恢复 PDF 下载',
+          };
+          await this.persistState();
+          this.launchDownloadLoop();
+          return;
+        }
+
         await this.db.resetStuckFetchingToPending(this.config.targetMode);
         const next = await this.db.getNextPendingPaper(this.config.targetMode);
         if (!next) {
@@ -980,6 +1119,41 @@ export class HarvesterCoordinator {
           stats,
         };
       }
+
+      case 'START_DOWNLOAD': {
+        await this.startDownload();
+        const stats = await this.db.getQueueStats();
+        return {
+          ok: true,
+          config: { ...this.config },
+          state: { ...this.state },
+          stats,
+        };
+      }
+
+      case 'RESUME_DOWNLOAD': {
+        await this.resumeDownload();
+        const stats = await this.db.getQueueStats();
+        return {
+          ok: true,
+          config: { ...this.config },
+          state: { ...this.state },
+          stats,
+        };
+      }
+
+      case 'RETRY_FAILED_DOWNLOADS': {
+        const retried = await this.db.retryFailedDownloadTasks();
+        this.db.emitSyncEvent('DB_CHANGED');
+        const stats = await this.db.getQueueStats();
+        return {
+          ok: true,
+          retried,
+          config: { ...this.config },
+          state: { ...this.state },
+          stats,
+        };
+      }
     }
   }
 
@@ -1013,6 +1187,7 @@ export class HarvesterCoordinator {
       this.state = {
         ...this.state,
         phase: 'RUNNING',
+        activeJob: 'crawl',
         processedInSession,
         nextFetchAt: null,
         statusMessage: '开始采集',
@@ -1032,9 +1207,11 @@ export class HarvesterCoordinator {
       const iconUrl =
         this.chrome.runtime.getURL?.('icons/icon-128.png') ??
         'icons/icon-128.png';
+      const actionVerb =
+        this.state.activeJob === 'download' ? '下载 PDF' : '采集';
       const detailText = paperTitle
-        ? `正在采集《${paperTitle.slice(0, 26)}》时触发知网验证，请完成滑块/弹窗验证后继续。点击此通知可直接前置验证窗口。`
-        : '采集已暂停：请完成知网滑块/弹窗验证后继续。点击此通知可直接前置验证窗口。';
+        ? `正在${actionVerb}《${paperTitle.slice(0, 26)}》时触发知网验证，请完成滑块/弹窗验证后继续。点击此通知可直接前置验证窗口。`
+        : `${actionVerb}已暂停：请完成知网滑块/弹窗验证后继续。点击此通知可直接前置验证窗口。`;
       await this.chrome.notifications.create(CAPTCHA_NOTIFICATION_ID, {
         type: 'basic',
         iconUrl,
@@ -1061,6 +1238,10 @@ export class HarvesterCoordinator {
 
   public async resume(): Promise<void> {
     await this.init();
+    if (this.state.activeJob === 'download') {
+      await this.resumeDownload();
+      return;
+    }
     await this.clearCaptchaNotification();
     if (this.isLoopRunning || this.isStarting) {
       return;
@@ -1074,6 +1255,7 @@ export class HarvesterCoordinator {
         this.state = {
           ...this.state,
           phase: 'IDLE',
+          activeJob: 'none',
           currentUid: null,
           currentTitle: null,
           nextFetchAt: null,
@@ -1090,12 +1272,96 @@ export class HarvesterCoordinator {
       this.state = {
         ...this.state,
         phase: 'RUNNING',
+        activeJob: 'crawl',
         processedInSession,
         nextFetchAt: null,
         statusMessage: '继续采集',
       };
       await this.persistState();
       this.launchLoop();
+    } finally {
+      this.isStarting = false;
+    }
+  }
+
+  public async startDownload(): Promise<void> {
+    await this.init();
+    if (this.isLoopRunning || this.isStarting) {
+      return;
+    }
+
+    this.isStarting = true;
+    try {
+      const next = await this.db.getNextPendingDownloadTask();
+      if (!next) {
+        this.state = {
+          ...this.state,
+          phase: 'IDLE',
+          activeJob: 'none',
+          currentUid: null,
+          currentTitle: null,
+          nextFetchAt: null,
+          statusMessage: '暂无待下载文献',
+        };
+        await this.persistState();
+        await this.clearWatchdog();
+        return;
+      }
+
+      const processedInSession =
+        this.state.phase === 'IDLE' || this.state.activeJob !== 'download'
+          ? 0
+          : this.state.processedInSession;
+
+      this.state = {
+        ...this.state,
+        phase: 'RUNNING',
+        activeJob: 'download',
+        processedInSession,
+        nextFetchAt: null,
+        statusMessage: '开始批量下载 PDF',
+      };
+      await this.persistState();
+      this.launchDownloadLoop();
+    } finally {
+      this.isStarting = false;
+    }
+  }
+
+  public async resumeDownload(): Promise<void> {
+    await this.init();
+    await this.clearCaptchaNotification();
+    if (this.isLoopRunning || this.isStarting) {
+      return;
+    }
+
+    this.isStarting = true;
+    try {
+      const next = await this.db.getNextPendingDownloadTask();
+      if (!next) {
+        this.state = {
+          ...this.state,
+          phase: 'IDLE',
+          activeJob: 'none',
+          currentUid: null,
+          currentTitle: null,
+          nextFetchAt: null,
+          statusMessage: 'PDF 下载完成',
+        };
+        await this.persistState();
+        await this.clearWatchdog();
+        return;
+      }
+
+      this.state = {
+        ...this.state,
+        phase: 'RUNNING',
+        activeJob: 'download',
+        nextFetchAt: null,
+        statusMessage: '继续下载 PDF',
+      };
+      await this.persistState();
+      this.launchDownloadLoop();
     } finally {
       this.isStarting = false;
     }
@@ -1764,6 +2030,650 @@ export class HarvesterCoordinator {
       await this.focusWorkerWindow();
     }
   }
+
+  // ==========================================================================
+  // PDF Batch Downloader Loop & chrome.downloads Confirmation
+  // ==========================================================================
+
+  private createPdfDownloadWaiter(
+    workerTabId: number,
+    signal: AbortSignal,
+  ): {
+    promise: Promise<
+      | { status: 'completed'; filename: string }
+      | { status: 'captcha'; captchaWindowId?: number }
+      | { status: 'failed'; reason: string }
+    >;
+    cancel: () => void;
+  } {
+    let settled = false;
+    let trackedDownloadId: number | null = null;
+    let trackedFilename = '';
+    let startTimer: ReturnType<typeof setTimeout> | null = null;
+    let completeTimer: ReturnType<typeof setTimeout> | null = null;
+    let onCreatedRef: ((item: ChromeDownloadItemLike) => void) | null = null;
+    let onChangedRef: ((delta: ChromeDownloadDeltaLike) => void) | null = null;
+    let onTabUpdatedRef:
+      | ((
+          tabId: number,
+          changeInfo: ChromeTabChangeInfoLike,
+          tab: ChromeTabLike,
+        ) => void)
+      | null = null;
+    let onAbortRef: (() => void) | null = null;
+    let resolveFn:
+      | ((
+          res:
+            | { status: 'completed'; filename: string }
+            | { status: 'captcha'; captchaWindowId?: number }
+            | { status: 'failed'; reason: string },
+        ) => void)
+      | null = null;
+
+    const cleanup = () => {
+      if (startTimer !== null) {
+        clearTimeout(startTimer);
+        startTimer = null;
+      }
+      if (completeTimer !== null) {
+        clearTimeout(completeTimer);
+        completeTimer = null;
+      }
+      if (onCreatedRef) {
+        this.chrome.downloads?.onCreated.removeListener?.(onCreatedRef);
+        onCreatedRef = null;
+      }
+      if (onChangedRef) {
+        this.chrome.downloads?.onChanged.removeListener?.(onChangedRef);
+        onChangedRef = null;
+      }
+      if (onTabUpdatedRef) {
+        this.chrome.tabs.onUpdated.removeListener(onTabUpdatedRef);
+        onTabUpdatedRef = null;
+      }
+      if (onAbortRef) {
+        signal.removeEventListener('abort', onAbortRef);
+        onAbortRef = null;
+      }
+    };
+
+    const finish = (
+      res:
+        | { status: 'completed'; filename: string }
+        | { status: 'captcha'; captchaWindowId?: number }
+        | { status: 'failed'; reason: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveFn?.(res);
+    };
+
+    const promise = new Promise<
+      | { status: 'completed'; filename: string }
+      | { status: 'captcha'; captchaWindowId?: number }
+      | { status: 'failed'; reason: string }
+    >((resolve) => {
+      resolveFn = resolve;
+
+      if (!this.chrome.downloads) {
+        finish({
+          status: 'failed',
+          reason: '未获得 Chrome downloads 权限，无法确认 PDF 下载状态',
+        });
+        return;
+      }
+
+      onCreatedRef = (item: ChromeDownloadItemLike) => {
+        if (settled || trackedDownloadId !== null) return;
+        const fname = (item.filename || '').toLowerCase();
+        const mime = (item.mime || '').toLowerCase();
+        const url = (item.finalUrl || item.url || '').toLowerCase();
+        // Reject CAJ files explicitly
+        if (fname.endsWith('.caj') || fname.endsWith('.nh') || fname.endsWith('.kdh')) {
+          return;
+        }
+        const looksLikePdfOrCnki =
+          fname.endsWith('.pdf') ||
+          mime.includes('pdf') ||
+          url.includes('cnki.net') ||
+          url.includes('download');
+        if (!looksLikePdfOrCnki) return;
+
+        trackedDownloadId = item.id;
+        trackedFilename = item.filename || '';
+        if (startTimer !== null) {
+          clearTimeout(startTimer);
+          startTimer = null;
+        }
+
+        if (item.state === 'complete') {
+          finish({ status: 'completed', filename: trackedFilename });
+          return;
+        }
+
+        completeTimer = setTimeout(() => {
+          finish({ status: 'failed', reason: 'PDF 文件写入超时' });
+        }, this.downloadCompleteTimeoutMs);
+      };
+
+      onChangedRef = (delta: ChromeDownloadDeltaLike) => {
+        if (settled || trackedDownloadId === null || delta.id !== trackedDownloadId) {
+          return;
+        }
+        if (delta.filename?.current) {
+          trackedFilename = delta.filename.current;
+        }
+        if (delta.state?.current === 'complete') {
+          finish({ status: 'completed', filename: trackedFilename });
+        } else if (delta.state?.current === 'interrupted') {
+          finish({
+            status: 'failed',
+            reason: `PDF 下载中断${delta.error?.current ? ` (${delta.error.current})` : ''}`,
+          });
+        }
+      };
+
+      // Catch CNKI target="_blank" download popup redirecting to /verify/ or captcha!
+      onTabUpdatedRef = (tabId, changeInfo, tab) => {
+        if (settled || trackedDownloadId !== null) return;
+        const url = tab?.url ?? changeInfo.url ?? '';
+        if (isCaptchaUrl(url)) {
+          const capWin =
+            tabId === workerTabId
+              ? (this.state.workerWindowId ?? tab?.windowId)
+              : (tab?.windowId ?? this.state.workerWindowId ?? undefined);
+          finish({ status: 'captcha', captchaWindowId: capWin });
+        }
+      };
+
+      onAbortRef = () => {
+        finish({ status: 'failed', reason: '任务已中止' });
+      };
+
+      this.chrome.downloads.onCreated.addListener(onCreatedRef);
+      this.chrome.downloads.onChanged.addListener(onChangedRef);
+      this.chrome.tabs.onUpdated.addListener(onTabUpdatedRef);
+      signal.addEventListener('abort', onAbortRef, { once: true });
+
+      startTimer = setTimeout(() => {
+        if (trackedDownloadId === null) {
+          finish({
+            status: 'failed',
+            reason: '点击 PDF 下载后未检测到文件下载（可能无全文权限或被知网拦截）',
+          });
+        }
+      }, this.downloadStartTimeoutMs);
+    });
+
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+      },
+    };
+  }
+
+  private async attemptPdfDownloadAtUrl(
+    url: string,
+    task: DownloadTaskRecord,
+    signal: AbortSignal,
+  ): Promise<
+    | { outcome: 'DONE'; downloadedFile: string; meta?: { cnkiFilename: string; cnkiDbcode: string; cnkiDbname: string; detailUrl: string } }
+    | { outcome: 'CAPTCHA_REQUIRED'; captchaWindowId?: number }
+    | { outcome: 'EXPIRED_OR_INVALID_URL'; reason: string }
+    | { outcome: 'FAILED'; reason: string }
+  > {
+    const { tabId, finalUrl } = await this.navigateAndWait(url, signal);
+    if (isCaptchaUrl(finalUrl)) {
+      return { outcome: 'CAPTCHA_REQUIRED' };
+    }
+
+    const dlWaiter = this.createPdfDownloadWaiter(tabId, signal);
+    let raw: unknown;
+    try {
+      raw = await this.sendMessageWithRetry<PdfDownloadTriggerOutcome>(
+        tabId,
+        { type: 'TRIGGER_PDF_DOWNLOAD', taskId: task.id, targetTitle: task.title },
+        signal,
+      );
+    } catch (err) {
+      dlWaiter.cancel();
+      throw err;
+    }
+
+    if (!isPdfTriggerOutcome(raw)) {
+      dlWaiter.cancel();
+      return { outcome: 'FAILED', reason: '详情页下载脚本返回异常格式' };
+    }
+
+    if (raw.outcome === 'CAPTCHA_REQUIRED') {
+      dlWaiter.cancel();
+      return { outcome: 'CAPTCHA_REQUIRED' };
+    }
+
+    if (raw.outcome === 'EXPIRED_OR_INVALID_URL') {
+      dlWaiter.cancel();
+      return { outcome: 'EXPIRED_OR_INVALID_URL', reason: raw.reason };
+    }
+
+    if (raw.outcome === 'PARSE_ERROR') {
+      dlWaiter.cancel();
+      return { outcome: 'FAILED', reason: raw.reason };
+    }
+
+    // Backfill permanent title_index whenever detail page resolves locator triple
+    if (raw.meta && (raw.meta.cnkiFilename || raw.meta.detailUrl)) {
+      await this.db.upsertTitleIndexEntries(
+        [
+          {
+            title: raw.meta.title || task.title,
+            cnkiFilename: raw.meta.cnkiFilename,
+            cnkiDbcode: raw.meta.cnkiDbcode,
+            cnkiDbname: raw.meta.cnkiDbname,
+            lastDetailUrl: raw.meta.detailUrl,
+          },
+        ],
+        false,
+      );
+    }
+
+    if (raw.outcome === 'NO_PDF') {
+      dlWaiter.cancel();
+      return { outcome: 'FAILED', reason: raw.reason };
+    }
+
+    // PDF button was clicked -> wait for chrome.downloads confirmation or CAPTCHA tab
+    const dlResult = await dlWaiter.promise;
+    if (dlResult.status === 'completed') {
+      return {
+        outcome: 'DONE',
+        downloadedFile: dlResult.filename,
+        meta: raw.meta,
+      };
+    }
+    if (dlResult.status === 'captcha') {
+      return {
+        outcome: 'CAPTCHA_REQUIRED',
+        captchaWindowId: dlResult.captchaWindowId,
+      };
+    }
+    return { outcome: 'FAILED', reason: dlResult.reason };
+  }
+
+  public async executeSingleDownloadTask(
+    task: DownloadTaskRecord,
+    signal: AbortSignal,
+  ): Promise<
+    | { outcome: 'DONE'; downloadedFile: string; cnkiFilename: string; cnkiDbcode: string; cnkiDbname: string; detailUrl: string; fromIndex: boolean }
+    | { outcome: 'CAPTCHA_REQUIRED'; captchaWindowId?: number }
+    | { outcome: 'NOT_FOUND'; reason: string }
+    | { outcome: 'FAILED'; reason: string }
+  > {
+    let detailUrl = task.detailUrl.trim();
+    let cnkiFilename = task.cnkiFilename.trim();
+    let cnkiDbcode = task.cnkiDbcode.trim();
+    let cnkiDbname = task.cnkiDbname.trim();
+    let fromIndex = task.fromIndex;
+
+    // 0. Always consult permanent shared title_index if task doesn't have a locator yet
+    if (!detailUrl && !cnkiFilename) {
+      const hit = await this.db.lookupTitleIndex(task.title);
+      if (hit) {
+        detailUrl = hit.lastDetailUrl.trim();
+        cnkiFilename = hit.cnkiFilename.trim();
+        cnkiDbcode = hit.cnkiDbcode.trim();
+        cnkiDbname = hit.cnkiDbname.trim();
+        fromIndex = true;
+      }
+    }
+
+    // Level 1: Direct cached detailUrl
+    if (detailUrl) {
+      const res1 = await this.attemptPdfDownloadAtUrl(detailUrl, task, signal);
+      if (res1.outcome === 'DONE') {
+        return {
+          outcome: 'DONE',
+          downloadedFile: res1.downloadedFile,
+          cnkiFilename: res1.meta?.cnkiFilename || cnkiFilename,
+          cnkiDbcode: res1.meta?.cnkiDbcode || cnkiDbcode,
+          cnkiDbname: res1.meta?.cnkiDbname || cnkiDbname,
+          detailUrl: res1.meta?.detailUrl || detailUrl,
+          fromIndex,
+        };
+      }
+      if (res1.outcome !== 'EXPIRED_OR_INVALID_URL') {
+        return res1;
+      }
+    }
+
+    // Level 2: Permanent KCMS triple URL (auto-heals expired v= signature)
+    if (cnkiFilename && cnkiDbcode) {
+      const permUrl = buildKcmsPermanentUrl(cnkiDbcode, cnkiDbname, cnkiFilename);
+      const res2 = await this.attemptPdfDownloadAtUrl(permUrl, task, signal);
+      if (res2.outcome === 'DONE') {
+        return {
+          outcome: 'DONE',
+          downloadedFile: res2.downloadedFile,
+          cnkiFilename: res2.meta?.cnkiFilename || cnkiFilename,
+          cnkiDbcode: res2.meta?.cnkiDbcode || cnkiDbcode,
+          cnkiDbname: res2.meta?.cnkiDbname || cnkiDbname,
+          detailUrl: res2.meta?.detailUrl || permUrl,
+          fromIndex,
+        };
+      }
+      if (res2.outcome !== 'EXPIRED_OR_INVALID_URL') {
+        return res2;
+      }
+    }
+
+    // Level 3: Search CNKI by title + verify match with Myers fuzzy title matcher
+    const searchUrl = buildCnkiTitleSearchUrl(task.title);
+    const { tabId, finalUrl } = await this.navigateAndWait(searchUrl, signal);
+    if (isCaptchaUrl(finalUrl)) {
+      return { outcome: 'CAPTCHA_REQUIRED' };
+    }
+
+    const lookupRaw = await this.sendMessageWithRetry<TitleSearchLookupOutcome>(
+      tabId,
+      { type: 'FIND_TITLE_MATCH_IN_SEARCH', targetTitle: task.title },
+      signal,
+    );
+
+    if (!isTitleLookupOutcome(lookupRaw)) {
+      return { outcome: 'FAILED', reason: '知网检索页未返回有效匹配结果' };
+    }
+    if (lookupRaw.outcome === 'CAPTCHA_REQUIRED') {
+      return { outcome: 'CAPTCHA_REQUIRED' };
+    }
+    if (lookupRaw.outcome === 'NOT_FOUND') {
+      return { outcome: 'NOT_FOUND', reason: NOT_FOUND_ERROR_MESSAGE };
+    }
+
+    const row = lookupRaw.row;
+    const foundDetailUrl = row.detailUrl.trim();
+    const foundFn = row.cnkiFilename.trim();
+    const foundDbcode = row.cnkiDbcode.trim();
+    const foundDbname = row.cnkiDbname.trim();
+
+    // Immediately persist newly discovered title <-> locator into permanent shared title_index!
+    await this.db.upsertTitleIndexEntries(
+      [
+        {
+          title: row.title || task.title,
+          cnkiFilename: foundFn,
+          cnkiDbcode: foundDbcode,
+          cnkiDbname: foundDbname,
+          lastDetailUrl: foundDetailUrl,
+        },
+      ],
+      false,
+    );
+
+    const targetUrl =
+      foundDetailUrl ||
+      (foundFn && foundDbcode
+        ? buildKcmsPermanentUrl(foundDbcode, foundDbname, foundFn)
+        : '');
+
+    if (!targetUrl) {
+      return { outcome: 'NOT_FOUND', reason: NOT_FOUND_ERROR_MESSAGE };
+    }
+
+    const res3 = await this.attemptPdfDownloadAtUrl(targetUrl, task, signal);
+    if (res3.outcome === 'DONE') {
+      return {
+        outcome: 'DONE',
+        downloadedFile: res3.downloadedFile,
+        cnkiFilename: res3.meta?.cnkiFilename || foundFn,
+        cnkiDbcode: res3.meta?.cnkiDbcode || foundDbcode,
+        cnkiDbname: res3.meta?.cnkiDbname || foundDbname,
+        detailUrl: res3.meta?.detailUrl || targetUrl,
+        fromIndex: false,
+      };
+    }
+    if (res3.outcome === 'EXPIRED_OR_INVALID_URL') {
+      return { outcome: 'FAILED', reason: res3.reason };
+    }
+    return res3;
+  }
+
+  private launchDownloadLoop(): void {
+    if (this.isLoopRunning) {
+      return;
+    }
+    this.isLoopRunning = true;
+    const gen = ++this.loopGeneration;
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+
+    const myPromise = this.runDownloadLoop(controller, gen).finally(() => {
+      if (this.loopPromise === myPromise) {
+        this.loopPromise = null;
+      }
+    });
+    this.loopPromise = myPromise;
+  }
+
+  private async runDownloadLoop(
+    controller: AbortController,
+    gen: number,
+  ): Promise<void> {
+    const { signal } = controller;
+    let shouldFocusForCaptcha = false;
+    let captchaTitle: string | undefined;
+    let captchaWindowId: number | undefined;
+
+    const isStale = () => signal.aborted || this.loopGeneration !== gen;
+
+    try {
+      while (!isStale()) {
+        if (this.state.phase !== 'RUNNING' && this.state.phase !== 'COOLDOWN') {
+          break;
+        }
+
+        const task = await this.db.getNextPendingDownloadTask();
+        if (isStale()) {
+          break;
+        }
+
+        if (!task) {
+          this.state = {
+            ...this.state,
+            phase: 'IDLE',
+            activeJob: 'none',
+            currentUid: null,
+            currentTitle: null,
+            nextFetchAt: null,
+            statusMessage: 'PDF 下载完成',
+          };
+          await this.persistState();
+          await this.clearWatchdog();
+          break;
+        }
+
+        this.state = {
+          ...this.state,
+          phase: 'RUNNING',
+          activeJob: 'download',
+          currentUid: task.id,
+          currentTitle: task.title,
+          nextFetchAt: null,
+          statusMessage: `正在下载 PDF: ${task.title}`,
+        };
+        await this.persistState();
+        if (isStale()) {
+          break;
+        }
+        await this.scheduleWatchdog();
+
+        let res: Awaited<ReturnType<HarvesterCoordinator['executeSingleDownloadTask']>>;
+        try {
+          res = await this.executeSingleDownloadTask(task, signal);
+        } catch (err) {
+          if (isAbortError(err) || isStale()) {
+            break;
+          }
+          if (this.state.workerTabId !== null) {
+            try {
+              const tab = await this.chrome.tabs.get(this.state.workerTabId);
+              if (isStale()) break;
+              if (isCaptchaUrl(tab.url)) {
+                res = { outcome: 'CAPTCHA_REQUIRED' };
+              } else {
+                res = {
+                  outcome: 'FAILED',
+                  reason: err instanceof Error ? err.message : String(err),
+                };
+              }
+            } catch {
+              if (!isStale()) {
+                await this.handleWorkerSurfaceClosed('下载标签页已关闭，已暂停');
+              }
+              break;
+            }
+          } else {
+            res = {
+              outcome: 'FAILED',
+              reason: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+
+        if (isStale()) {
+          break;
+        }
+
+        if (res.outcome === 'CAPTCHA_REQUIRED') {
+          this.state = {
+            ...this.state,
+            phase: 'PAUSED_CAPTCHA',
+            activeJob: 'download',
+            currentUid: null,
+            currentTitle: null,
+            nextFetchAt: null,
+            statusMessage: CAPTCHA_PAUSE_MESSAGE,
+          };
+          await this.persistState();
+          await this.clearWatchdog();
+          shouldFocusForCaptcha = true;
+          captchaTitle = task.title;
+          captchaWindowId = res.captchaWindowId;
+          break;
+        }
+
+        if (res.outcome === 'DONE') {
+          await this.db.updateDownloadTaskResult(task.id, {
+            status: 'done',
+            downloadedFile: res.downloadedFile,
+            cnkiFilename: res.cnkiFilename,
+            cnkiDbcode: res.cnkiDbcode,
+            cnkiDbname: res.cnkiDbname,
+            detailUrl: res.detailUrl,
+            fromIndex: res.fromIndex,
+          });
+        } else if (res.outcome === 'NOT_FOUND') {
+          await this.db.updateDownloadTaskResult(task.id, {
+            status: 'not_found',
+            errorMsg: res.reason,
+          });
+        } else {
+          await this.db.updateDownloadTaskResult(task.id, {
+            status: 'failed',
+            errorMsg: res.reason,
+          });
+        }
+
+        if (isStale()) {
+          break;
+        }
+
+        const nextDaily = this.incrementDailyFetchCount();
+        this.state = {
+          ...this.state,
+          processedInSession: this.state.processedInSession + 1,
+          dailyFetchDate: nextDaily.dailyFetchDate,
+          dailyFetchCount: nextDaily.dailyFetchCount,
+        };
+
+        const nextTask = await this.db.getNextPendingDownloadTask();
+        if (isStale()) {
+          break;
+        }
+
+        if (!nextTask) {
+          this.state = {
+            ...this.state,
+            phase: 'IDLE',
+            activeJob: 'none',
+            currentUid: null,
+            currentTitle: null,
+            nextFetchAt: null,
+            statusMessage: 'PDF 下载完成',
+          };
+          await this.persistState();
+          await this.clearWatchdog();
+          break;
+        }
+
+        const dlEvery = this.config.downloadBatchCooldownEvery ?? 15;
+        const dlCooldownMs = this.config.downloadBatchCooldownMs ?? 25000;
+        const dlMinMs = this.config.downloadMinDelayMs ?? 4000;
+        const dlMaxMs = this.config.downloadMaxDelayMs ?? 8000;
+
+        const isBatchCooldown =
+          dlEvery > 0 && this.state.processedInSession % dlEvery === 0;
+        const delayMs = isBatchCooldown
+          ? dlCooldownMs
+          : this.randomInt(dlMinMs, dlMaxMs);
+
+        this.state = {
+          ...this.state,
+          phase: 'COOLDOWN',
+          activeJob: 'download',
+          currentUid: null,
+          currentTitle: null,
+          nextFetchAt: this.nowFn() + delayMs,
+          statusMessage: isBatchCooldown
+            ? `下载批次休眠中（${Math.round(delayMs / 1000)} 秒）`
+            : `等待下载限速间隔（${(delayMs / 1000).toFixed(1)} 秒）`,
+        };
+        await this.persistState();
+        await this.scheduleWatchdog();
+
+        try {
+          await this.sleepFn(delayMs, signal);
+        } catch (err) {
+          if (isAbortError(err) || isStale()) {
+            break;
+          }
+          throw err;
+        }
+      }
+    } finally {
+      if (this.loopGeneration === gen) {
+        if (this.activeAbortController === controller) {
+          this.activeAbortController = null;
+        }
+        this.isLoopRunning = false;
+      }
+    }
+
+    if (shouldFocusForCaptcha && this.loopGeneration === gen) {
+      await this.notifyCaptchaRequired(captchaTitle);
+      if (captchaWindowId !== undefined) {
+        try {
+          await this.chrome.windows.update(captchaWindowId, { focused: true });
+        } catch {
+          await this.focusWorkerWindow();
+        }
+      } else {
+        await this.focusWorkerWindow();
+      }
+    }
+  }
 }
 
 export function createRealChromeApi(): ChromeApi {
@@ -1820,6 +2730,17 @@ export function createRealChromeApi(): ChromeApi {
               resolve(true);
             }),
           onClicked: globalChrome.notifications.onClicked,
+        }
+      : undefined,
+    downloads: (globalChrome as typeof globalChrome & { downloads?: ChromeDownloadsLike })
+      .downloads
+      ? {
+          onCreated: (
+            globalChrome as typeof globalChrome & { downloads: ChromeDownloadsLike }
+          ).downloads.onCreated,
+          onChanged: (
+            globalChrome as typeof globalChrome & { downloads: ChromeDownloadsLike }
+          ).downloads.onChanged,
         }
       : undefined,
   };

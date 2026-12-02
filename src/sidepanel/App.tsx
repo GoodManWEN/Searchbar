@@ -18,11 +18,13 @@ import {
   STORAGE_KEY_CONFIG,
   STORAGE_KEY_STATE,
   SYNC_CHANNEL_NAME,
+  type ActiveJobKind,
   type CrawlerCommandType,
   type CrawlerConfig,
   type CrawlerPhase,
   type CrawlerRuntimeState,
   type DataSourceTag,
+  type DownloadTaskRecord,
   type ExportArtifact,
   type ExtRequest,
   type ImportSummary,
@@ -35,8 +37,11 @@ import {
   clearPapers,
   deletePaper,
   getQueueStats,
+  getTitleIndexCount,
   listAllPapers,
+  listDownloadTasks,
 } from '../storage/db';
+import { DownloadView } from './DownloadView';
 
 type FilterTab = 'pending' | 'partial' | 'done' | 'failed';
 type ClearScope = 'done' | 'all';
@@ -193,12 +198,41 @@ function normalizeConfig(raw: unknown): CrawlerConfig {
       ? raw.targetMode
       : DEFAULT_CRAWLER_CONFIG.targetMode;
 
+  const downloadMinDelayMs =
+    typeof raw.downloadMinDelayMs === 'number' &&
+    Number.isFinite(raw.downloadMinDelayMs)
+      ? Math.max(500, Math.min(60000, Math.round(raw.downloadMinDelayMs)))
+      : (DEFAULT_CRAWLER_CONFIG.downloadMinDelayMs ?? 4000);
+
+  const rawDlMax =
+    typeof raw.downloadMaxDelayMs === 'number' &&
+    Number.isFinite(raw.downloadMaxDelayMs)
+      ? Math.max(500, Math.min(120000, Math.round(raw.downloadMaxDelayMs)))
+      : (DEFAULT_CRAWLER_CONFIG.downloadMaxDelayMs ?? 8000);
+  const downloadMaxDelayMs = Math.max(downloadMinDelayMs, rawDlMax);
+
+  const downloadBatchCooldownEvery =
+    typeof raw.downloadBatchCooldownEvery === 'number' &&
+    Number.isFinite(raw.downloadBatchCooldownEvery)
+      ? Math.max(1, Math.min(200, Math.round(raw.downloadBatchCooldownEvery)))
+      : (DEFAULT_CRAWLER_CONFIG.downloadBatchCooldownEvery ?? 15);
+
+  const downloadBatchCooldownMs =
+    typeof raw.downloadBatchCooldownMs === 'number' &&
+    Number.isFinite(raw.downloadBatchCooldownMs)
+      ? Math.max(1000, Math.min(600000, Math.round(raw.downloadBatchCooldownMs)))
+      : (DEFAULT_CRAWLER_CONFIG.downloadBatchCooldownMs ?? 25000);
+
   return {
     minDelayMs,
     maxDelayMs,
     batchCooldownEvery,
     batchCooldownMs,
     targetMode,
+    downloadMinDelayMs,
+    downloadMaxDelayMs,
+    downloadBatchCooldownEvery,
+    downloadBatchCooldownMs,
   };
 }
 
@@ -220,8 +254,14 @@ function normalizeRuntimeState(raw: unknown): CrawlerRuntimeState {
       ? (raw.phase as CrawlerPhase)
       : INITIAL_RUNTIME_STATE.phase;
 
+  const activeJob: ActiveJobKind =
+    raw.activeJob === 'crawl' || raw.activeJob === 'download' || raw.activeJob === 'none'
+      ? raw.activeJob
+      : 'none';
+
   return {
     phase,
+    activeJob,
     currentUid: typeof raw.currentUid === 'string' ? raw.currentUid : null,
     currentTitle:
       typeof raw.currentTitle === 'string' ? raw.currentTitle : null,
@@ -315,7 +355,10 @@ function getPhasePillModifier(phase: CrawlerPhase): string {
 export function App() {
   const isExtensionEnv = useMemo(() => hasChromeRuntimeApi(), []);
 
+  const [activePage, setActivePage] = useState<'crawl' | 'download'>('crawl');
   const [papers, setPapers] = useState<PaperRecord[]>([]);
+  const [downloadTasks, setDownloadTasks] = useState<DownloadTaskRecord[]>([]);
+  const [titleIndexCount, setTitleIndexCount] = useState<number>(0);
   const [stats, setStats] = useState<QueueStats>(EMPTY_STATS);
   const [config, setConfig] = useState<CrawlerConfig>(DEFAULT_CRAWLER_CONFIG);
   const [runtimeState, setRuntimeState] =
@@ -368,15 +411,20 @@ export function App() {
   const refreshDb = useCallback(async () => {
     const seq = ++dbLoadSeqRef.current;
     try {
-      const [nextPapers, nextStats] = await Promise.all([
-        listAllPapers(),
-        getQueueStats(),
-      ]);
+      const [nextPapers, nextStats, nextDownloads, nextIndexCount] =
+        await Promise.all([
+          listAllPapers(),
+          getQueueStats(),
+          listDownloadTasks(),
+          getTitleIndexCount(),
+        ]);
       if (seq !== dbLoadSeqRef.current) {
         return;
       }
       setPapers(nextPapers);
       setStats(nextStats);
+      setDownloadTasks(nextDownloads);
+      setTitleIndexCount(nextIndexCount);
     } catch {
       // Ignore transient IndexedDB read errors during rapid updates
     }
@@ -957,12 +1005,17 @@ export function App() {
 
   const isRunningOrCooldown =
     runtimeState.phase === 'RUNNING' || runtimeState.phase === 'COOLDOWN';
+  const isDownloadActive =
+    isRunningOrCooldown && runtimeState.activeJob === 'download';
+  const isCrawlRunning =
+    isRunningOrCooldown && runtimeState.activeJob !== 'download';
   const isPaused =
-    runtimeState.phase === 'PAUSED_USER' ||
-    runtimeState.phase === 'PAUSED_CAPTCHA';
+    (runtimeState.phase === 'PAUSED_USER' ||
+      runtimeState.phase === 'PAUSED_CAPTCHA') &&
+    runtimeState.activeJob !== 'download';
 
   const primaryAction = useMemo(() => {
-    if (isRunningOrCooldown) {
+    if (isCrawlRunning) {
       return {
         label: '⏸ 暂停',
         command: 'PAUSE' as CrawlerCommandType,
@@ -980,8 +1033,9 @@ export function App() {
         title: '继续采集队列',
       };
     }
-    const startTooltip =
-      remainingFetchCount === 0
+    const startTooltip = isDownloadActive
+      ? 'PDF 批量下载正在运行，请先暂停后再启动题录采集'
+      : remainingFetchCount === 0
         ? '队列中暂无待补全文献'
         : stats.partial > 0
           ? `优先补全 ${stats.partial} 篇「部分完成」文献，再采集 ${untouchedCount} 篇「未完成」文献`
@@ -993,13 +1047,14 @@ export function App() {
           : '▶ 开始获取',
       command: 'START' as CrawlerCommandType,
       className: 'sp-btn sp-btn--primary',
-      disabled: !isExtensionEnv || remainingFetchCount === 0,
+      disabled: !isExtensionEnv || remainingFetchCount === 0 || isDownloadActive,
       title: startTooltip,
     };
   }, [
+    isCrawlRunning,
+    isDownloadActive,
     isExtensionEnv,
     isPaused,
-    isRunningOrCooldown,
     remainingFetchCount,
     stats.partial,
     untouchedCount,
@@ -1011,12 +1066,29 @@ export function App() {
 
   return (
     <div className="sp-shell">
-      {/* Section 1: Header & 4-Card Stats Filter Bar */}
+      {/* Section 1: Header & View Switch */}
       <header className="sp-header">
         <div className="sp-title-row">
           <div className="sp-brand">
-            <h1 className="sp-title">知网文献采集器</h1>
-            <span className="sp-subtitle">题录摘要与引文网络</span>
+            <h1 className="sp-title">
+              {activePage === 'download' ? '知网 PDF 下载' : '知网文献采集器'}
+            </h1>
+            <button
+              type="button"
+              className={`sp-nav-switch ${
+                activePage === 'download' ? 'sp-nav-switch--back' : ''
+              }`}
+              title={
+                activePage === 'download'
+                  ? '返回主页面（题录摘要与引文采集）'
+                  : '切换到 PDF 批量下载页面（共享永久标题链接索引库）'
+              }
+              onClick={() =>
+                setActivePage((prev) => (prev === 'crawl' ? 'download' : 'crawl'))
+              }
+            >
+              {activePage === 'download' ? '← 返回题录采集' : 'PDF 批量下载 ⇄'}
+            </button>
           </div>
           <div className="sp-header-pills">
             <span
@@ -1035,7 +1107,8 @@ export function App() {
           </div>
         </div>
 
-        <div className="sp-stats-grid" role="group" aria-label="队列状态筛选">
+        {activePage === 'crawl' && (
+          <div className="sp-stats-grid" role="group" aria-label="队列状态筛选">
           <button
             type="button"
             className={`sp-stat-card sp-stat-card--pending ${
@@ -1088,10 +1161,25 @@ export function App() {
             <span className="sp-stat-value">{stats.failed}</span>
           </button>
         </div>
+        )}
       </header>
 
-      {/* Scrollable Middle Workspace */}
-      <main className="sp-body">
+      {activePage === 'download' ? (
+        <DownloadView
+          isExtensionEnv={isExtensionEnv}
+          config={config}
+          runtimeState={runtimeState}
+          nowMs={nowMs}
+          indexCount={titleIndexCount}
+          tasks={downloadTasks}
+          sendCrawlerCommand={sendCrawlerCommand}
+          onRefreshDb={refreshDb}
+          triggerArtifactDownload={triggerArtifactDownload}
+        />
+      ) : (
+        <>
+          {/* Scrollable Middle Workspace */}
+          <main className="sp-body">
         {!isExtensionEnv && (
           <div className="sp-env-notice">
             未检测到 Chrome 扩展运行时，当前处于本地预览模式（支持文件导入、队列管理与导出）。
@@ -1902,6 +1990,8 @@ export function App() {
           </button>
         </div>
       </footer>
+        </>
+      )}
     </div>
   );
 }

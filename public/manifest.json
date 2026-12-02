@@ -14,7 +14,8 @@
     "sidePanel",
     "tabs",
     "alarms",
-    "notifications"
+    "notifications",
+    "downloads"
   ],
   "host_permissions": [
     "*://*.cnki.net/*"

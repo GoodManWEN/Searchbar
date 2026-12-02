@@ -19,6 +19,9 @@ import {
   type CheckedRowSummary,
   type ConfirmableSlot,
   type DataSourceTag,
+  type DownloadTaskRecord,
+  type DownloadTaskStatus,
+  type ExportArtifact,
   type HarvestedDetailPayload,
   type KnownBadgeInfo,
   type KnownStatusQueryItem,
@@ -29,6 +32,9 @@ import {
   type ReferenceItem,
   type SyncBroadcastEvent,
   type TargetMode,
+  type TitleIndexBackupPayload,
+  type TitleIndexEntry,
+  type TitleIndexImportSummary,
 } from '../shared/types';
 
 interface HarvesterDBSchema extends DBSchema {
@@ -43,10 +49,23 @@ interface HarvesterDBSchema extends DBSchema {
       by_updatedAt: number;
     };
   };
+  title_index: {
+    key: string;
+    value: TitleIndexEntry;
+  };
+  download_tasks: {
+    key: string;
+    value: DownloadTaskRecord;
+    indexes: {
+      by_status: DownloadTaskStatus;
+    };
+  };
 }
 
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'papers' as const;
+const TITLE_INDEX_STORE = 'title_index' as const;
+const DOWNLOAD_TASKS_STORE = 'download_tasks' as const;
 
 const SOURCE_PRIORITY: Record<DataSourceTag, number> = {
   cnki_checkbox: 1,
@@ -76,6 +95,15 @@ function getDb(): Promise<IDBPDatabase<HarvesterDBSchema>> {
           store.createIndex('by_normKey', 'normKey', { unique: false });
           store.createIndex('by_status', 'status', { unique: false });
           store.createIndex('by_updatedAt', 'updatedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(TITLE_INDEX_STORE)) {
+          db.createObjectStore(TITLE_INDEX_STORE, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(DOWNLOAD_TASKS_STORE)) {
+          const dlStore = db.createObjectStore(DOWNLOAD_TASKS_STORE, {
+            keyPath: 'id',
+          });
+          dlStore.createIndex('by_status', 'status', { unique: false });
         }
       },
     });
@@ -620,6 +648,20 @@ export async function upsertCheckedSummaries(
   const all = await tx.store.getAll();
   await tx.done;
 
+  // Automatically persist title <-> CNKI locator into permanent shared title_index
+  const indexInputs = items
+    .filter((item) => item.title.trim() && (item.cnkiFilename.trim() || item.detailUrl.trim()))
+    .map((item) => ({
+      title: item.title,
+      cnkiFilename: item.cnkiFilename,
+      cnkiDbcode: item.cnkiDbcode,
+      cnkiDbname: item.cnkiDbname,
+      lastDetailUrl: item.detailUrl,
+    }));
+  if (indexInputs.length > 0) {
+    await upsertTitleIndexEntries(indexInputs, false);
+  }
+
   if (changed) {
     emitSyncEvent('DB_CHANGED');
   }
@@ -942,6 +984,23 @@ export async function applyHarvestSuccess(
 
   await tx.store.put(finalized);
   await tx.done;
+
+  // Automatically persist verified detail locator into permanent shared title_index
+  if (finalized.title && (finalized.cnkiFilename || finalized.detailUrl)) {
+    await upsertTitleIndexEntries(
+      [
+        {
+          title: finalized.title,
+          cnkiFilename: finalized.cnkiFilename,
+          cnkiDbcode: finalized.cnkiDbcode,
+          cnkiDbname: finalized.cnkiDbname,
+          lastDetailUrl: finalized.detailUrl,
+        },
+      ],
+      false,
+    );
+  }
+
   emitSyncEvent('DB_CHANGED');
   return finalized;
 }
@@ -1034,6 +1093,7 @@ export async function retryFailedPapers(mode: TargetMode): Promise<number> {
   return count;
 }
 
+
 export async function deletePaper(uid: string): Promise<void> {
   const db = await getDb();
   const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -1065,6 +1125,7 @@ export async function clearPapers(scope: 'done' | 'all'): Promise<number> {
   return count;
 }
 
+
 export async function resetStuckFetchingToPending(
   mode: TargetMode = 'full',
 ): Promise<number> {
@@ -1084,6 +1145,460 @@ export async function resetStuckFetchingToPending(
     count += 1;
   }
 
+  await tx.done;
+  if (count > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return count;
+}
+
+// ============================================================================
+// Shared Permanent Title <-> CNKI Locator Index (`title_index`)
+// Never cleared by main-page or download-page queue clears.
+// No matchKey is persisted — normalizeForTitleMatch is computed on the fly.
+// ============================================================================
+
+export interface TitleIndexUpsertInput {
+  title: string;
+  cnkiFilename?: string;
+  cnkiDbcode?: string;
+  cnkiDbname?: string;
+  lastDetailUrl?: string;
+  updatedAt?: number;
+}
+
+function buildTitleIndexKey(cnkiFilename: string, title: string): string {
+  const fn = cnkiFilename.trim();
+  if (fn) {
+    return `cnki:${fn.toUpperCase()}`;
+  }
+  return `title:${cleanTitleDisplay(title)}`;
+}
+
+function findEntryInMemory(
+  entries: TitleIndexEntry[],
+  cnkiFilename: string,
+  title: string,
+): TitleIndexEntry | undefined {
+  const cleanFn = cnkiFilename.trim().toUpperCase();
+  if (cleanFn) {
+    const byFn = entries.find(
+      (e) =>
+        e.key === `cnki:${cleanFn}` ||
+        e.cnkiFilename.trim().toUpperCase() === cleanFn,
+    );
+    if (byFn) return byFn;
+  }
+
+  const targetMatchKey = normalizeForTitleMatch(title);
+  if (!targetMatchKey) return undefined;
+
+  // Pass 1: exact normalized match
+  for (const e of entries) {
+    if (normalizeForTitleMatch(e.title) === targetMatchKey) {
+      return e;
+    }
+  }
+  // Pass 2: fuzzy Myers edit-distance + edit-script shape match
+  for (const e of entries) {
+    const recKey = normalizeForTitleMatch(e.title);
+    if (recKey && matchNormalizedTitle(targetMatchKey, recKey)) {
+      return e;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Incrementally upsert title <-> CNKI locator mappings into permanent `title_index`.
+ * Supports incremental overwrite merging across local usage & teammate JSON imports.
+ */
+export async function upsertTitleIndexEntries(
+  inputs: TitleIndexUpsertInput[],
+  emitEvent = true,
+): Promise<TitleIndexImportSummary> {
+  if (inputs.length === 0) {
+    return { totalParsed: 0, inserted: 0, updated: 0 };
+  }
+
+  const db = await getDb();
+  const tx = db.transaction(TITLE_INDEX_STORE, 'readwrite');
+  const currentEntries = await tx.store.getAll();
+
+  let totalParsed = 0;
+  let inserted = 0;
+  let updated = 0;
+
+  for (const raw of inputs) {
+    const title = cleanTitleDisplay(raw.title ?? '');
+    const cnkiFilename = (raw.cnkiFilename ?? '').trim();
+    const cnkiDbname = (raw.cnkiDbname ?? '').trim();
+    const cnkiDbcode = (
+      raw.cnkiDbcode?.trim() ||
+      (cnkiDbname ? cnkiDbname.slice(0, 4) : '')
+    ).toUpperCase();
+    const lastDetailUrl = (raw.lastDetailUrl ?? '').trim();
+
+    if (!title || (!cnkiFilename && !lastDetailUrl)) {
+      continue;
+    }
+    totalParsed += 1;
+
+    const ts =
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+        ? raw.updatedAt
+        : nowMs();
+
+    const existing = findEntryInMemory(currentEntries, cnkiFilename, title);
+
+    if (!existing) {
+      const entry: TitleIndexEntry = {
+        key: buildTitleIndexKey(cnkiFilename, title),
+        title,
+        cnkiFilename,
+        cnkiDbcode,
+        cnkiDbname,
+        lastDetailUrl,
+        updatedAt: ts,
+      };
+      await tx.store.put(entry);
+      currentEntries.push(entry);
+      inserted += 1;
+      continue;
+    }
+
+    const mergedFilename = cnkiFilename || existing.cnkiFilename;
+    const mergedDbname = cnkiDbname || existing.cnkiDbname;
+    const mergedDbcode =
+      cnkiDbcode ||
+      existing.cnkiDbcode ||
+      (mergedDbname ? mergedDbname.slice(0, 4).toUpperCase() : '');
+    const mergedUrl = mergeDetailUrl(
+      existing.lastDetailUrl,
+      lastDetailUrl,
+      ts >= existing.updatedAt,
+    );
+    const mergedTitle = title.length >= existing.title.length ? title : existing.title;
+    const nextKey = buildTitleIndexKey(mergedFilename, mergedTitle);
+
+    const nextEntry: TitleIndexEntry = {
+      key: nextKey,
+      title: mergedTitle,
+      cnkiFilename: mergedFilename,
+      cnkiDbcode: mergedDbcode,
+      cnkiDbname: mergedDbname,
+      lastDetailUrl: mergedUrl,
+      updatedAt: Math.max(existing.updatedAt, ts),
+    };
+
+    if (nextEntry.key !== existing.key) {
+      await tx.store.delete(existing.key);
+    }
+    await tx.store.put(nextEntry);
+
+    const idx = currentEntries.indexOf(existing);
+    if (idx >= 0) {
+      currentEntries[idx] = nextEntry;
+    }
+    updated += 1;
+  }
+
+  await tx.done;
+
+  if (emitEvent && (inserted > 0 || updated > 0)) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return { totalParsed, inserted, updated };
+}
+
+export async function lookupTitleIndex(
+  title: string,
+): Promise<TitleIndexEntry | null> {
+  const clean = cleanTitleDisplay(title);
+  if (!clean) return null;
+  const db = await getDb();
+  const entries = await db.getAll(TITLE_INDEX_STORE);
+  return findEntryInMemory(entries, '', clean) ?? null;
+}
+
+export async function listAllTitleIndex(): Promise<TitleIndexEntry[]> {
+  const db = await getDb();
+  const entries = await db.getAll(TITLE_INDEX_STORE);
+  return entries.sort((a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
+}
+
+export async function getTitleIndexCount(): Promise<number> {
+  const db = await getDb();
+  return db.count(TITLE_INDEX_STORE);
+}
+
+export async function exportTitleIndexBackup(): Promise<ExportArtifact> {
+  const entries = await listAllTitleIndex();
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+  const payload: TitleIndexBackupPayload = {
+    version: 1,
+    exportedAt: now.toISOString(),
+    count: entries.length,
+    entries,
+  };
+
+  return {
+    filename: `cnki-title-index-${stamp}.json`,
+    mimeType: 'application/json;charset=utf-8',
+    content: JSON.stringify(payload, null, 2),
+  };
+}
+
+/**
+ * Incrementally import & merge a title-index backup JSON (also accepts main-page PaperRecord[] JSON).
+ * Backfills matching pending download tasks automatically!
+ */
+export async function importTitleIndexBackupText(
+  content: string,
+): Promise<TitleIndexImportSummary> {
+  const cleaned = content.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) {
+    return { totalParsed: 0, inserted: 0, updated: 0 };
+  }
+
+  const parsed = JSON.parse(cleaned) as unknown;
+  let rawList: unknown[] = [];
+
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.entries)) {
+      rawList = obj.entries;
+    } else if (Array.isArray(obj.papers)) {
+      rawList = obj.papers;
+    }
+  }
+
+  const inputs: TitleIndexUpsertInput[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const title = typeof rec.title === 'string' ? rec.title : '';
+    const cnkiFilename = typeof rec.cnkiFilename === 'string' ? rec.cnkiFilename : '';
+    const cnkiDbcode = typeof rec.cnkiDbcode === 'string' ? rec.cnkiDbcode : '';
+    const cnkiDbname = typeof rec.cnkiDbname === 'string' ? rec.cnkiDbname : '';
+    const lastDetailUrl =
+      typeof rec.lastDetailUrl === 'string'
+        ? rec.lastDetailUrl
+        : typeof rec.detailUrl === 'string'
+          ? rec.detailUrl
+          : '';
+    const updatedAt = typeof rec.updatedAt === 'number' ? rec.updatedAt : undefined;
+
+    if (title.trim() && (cnkiFilename.trim() || lastDetailUrl.trim())) {
+      inputs.push({
+        title,
+        cnkiFilename,
+        cnkiDbcode,
+        cnkiDbname,
+        lastDetailUrl,
+        updatedAt,
+      });
+    }
+  }
+
+  const summary = await upsertTitleIndexEntries(inputs, false);
+
+  // Backfill any pending download tasks that now match the newly merged index
+  if (summary.inserted > 0 || summary.updated > 0) {
+    const db = await getDb();
+    const indexEntries = await db.getAll(TITLE_INDEX_STORE);
+    const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+    const tasks = await tx.store.getAll();
+    for (const task of tasks) {
+      if (task.status !== 'pending' || (task.cnkiFilename && task.cnkiDbcode)) {
+        continue;
+      }
+      const hit = findEntryInMemory(indexEntries, task.cnkiFilename, task.title);
+      if (hit) {
+        await tx.store.put({
+          ...task,
+          cnkiFilename: hit.cnkiFilename || task.cnkiFilename,
+          cnkiDbcode: hit.cnkiDbcode || task.cnkiDbcode,
+          cnkiDbname: hit.cnkiDbname || task.cnkiDbname,
+          detailUrl: mergeDetailUrl(task.detailUrl, hit.lastDetailUrl, true),
+          fromIndex: true,
+          updatedAt: nowMs(),
+        });
+      }
+    }
+    await tx.done;
+    emitSyncEvent('DB_CHANGED');
+  }
+
+  return summary;
+}
+
+// ============================================================================
+// PDF Batch Download Queue (`download_tasks`)
+// ============================================================================
+
+export async function enqueueDownloadTitles(
+  titles: string[],
+): Promise<{ added: number; skippedDuplicates: number; matchedIndex: number }> {
+  const db = await getDb();
+  const [existingTasks, indexEntries] = await Promise.all([
+    db.getAll(DOWNLOAD_TASKS_STORE),
+    db.getAll(TITLE_INDEX_STORE),
+  ]);
+
+  const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+  const existingMatchKeys = existingTasks.map((t) => normalizeForTitleMatch(t.title));
+
+  let added = 0;
+  let skippedDuplicates = 0;
+  let matchedIndex = 0;
+
+  for (const rawTitle of titles) {
+    const title = cleanTitleDisplay(rawTitle);
+    const matchKey = normalizeForTitleMatch(title);
+    if (!title || !matchKey) continue;
+
+    const alreadyQueued = existingMatchKeys.some(
+      (k) => k === matchKey || matchNormalizedTitle(k, matchKey),
+    );
+    if (alreadyQueued) {
+      skippedDuplicates += 1;
+      continue;
+    }
+
+    const hit = findEntryInMemory(indexEntries, '', title);
+    if (hit) {
+      matchedIndex += 1;
+    }
+
+    const ts = nowMs();
+    const record: DownloadTaskRecord = {
+      id: `dl_${ts}_${Math.random().toString(36).slice(2, 7)}`,
+      title,
+      status: 'pending',
+      cnkiFilename: hit?.cnkiFilename ?? '',
+      cnkiDbcode: hit?.cnkiDbcode ?? '',
+      cnkiDbname: hit?.cnkiDbname ?? '',
+      detailUrl: hit?.lastDetailUrl ?? '',
+      fromIndex: Boolean(hit),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    await tx.store.put(record);
+    existingMatchKeys.push(matchKey);
+    added += 1;
+  }
+
+  await tx.done;
+  if (added > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return { added, skippedDuplicates, matchedIndex };
+}
+
+export async function listDownloadTasks(): Promise<DownloadTaskRecord[]> {
+  const db = await getDb();
+  const all = await db.getAll(DOWNLOAD_TASKS_STORE);
+  return all.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+}
+
+export async function getNextPendingDownloadTask(): Promise<DownloadTaskRecord | null> {
+  const db = await getDb();
+  const pendings = await db.getAllFromIndex(
+    DOWNLOAD_TASKS_STORE,
+    'by_status',
+    'pending',
+  );
+  pendings.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  return pendings[0] ?? null;
+}
+
+export async function updateDownloadTaskResult(
+  id: string,
+  patch: Partial<
+    Pick<
+      DownloadTaskRecord,
+      | 'status'
+      | 'cnkiFilename'
+      | 'cnkiDbcode'
+      | 'cnkiDbname'
+      | 'detailUrl'
+      | 'fromIndex'
+      | 'downloadedFile'
+      | 'errorMsg'
+    >
+  >,
+): Promise<DownloadTaskRecord | null> {
+  const db = await getDb();
+  const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+  const existing = await tx.store.get(id);
+  if (!existing) {
+    await tx.done;
+    return null;
+  }
+
+  const updated: DownloadTaskRecord = {
+    ...existing,
+    ...patch,
+    updatedAt: nowMs(),
+  };
+  if (patch.status === 'done') {
+    delete updated.errorMsg;
+  }
+
+  await tx.store.put(updated);
+  await tx.done;
+  emitSyncEvent('DB_CHANGED');
+  return updated;
+}
+
+export async function retryFailedDownloadTasks(): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+  const failed = await tx.store.index('by_status').getAll('failed');
+  let count = 0;
+
+  for (const task of failed) {
+    const next: DownloadTaskRecord = {
+      ...task,
+      status: 'pending',
+      updatedAt: nowMs(),
+    };
+    delete next.errorMsg;
+    await tx.store.put(next);
+    count += 1;
+  }
+
+  await tx.done;
+  if (count > 0) {
+    emitSyncEvent('DB_CHANGED');
+  }
+  return count;
+}
+
+export async function deleteDownloadTask(id: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+  await tx.store.delete(id);
+  await tx.done;
+  emitSyncEvent('DB_CHANGED');
+}
+
+/**
+ * Clears ONLY the download queue (`download_tasks`).
+ * NEVER touches the shared permanent `title_index` or main-page `papers`.
+ */
+export async function clearDownloadTasks(): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(DOWNLOAD_TASKS_STORE, 'readwrite');
+  const count = await tx.store.count();
+  await tx.store.clear();
   await tx.done;
   if (count > 0) {
     emitSyncEvent('DB_CHANGED');

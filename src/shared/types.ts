@@ -95,6 +95,11 @@ export interface CrawlerConfig {
   batchCooldownEvery: number;
   batchCooldownMs: number;
   targetMode: TargetMode;
+  /** Conservative rate limits dedicated to PDF batch downloading */
+  downloadMinDelayMs?: number;
+  downloadMaxDelayMs?: number;
+  downloadBatchCooldownEvery?: number;
+  downloadBatchCooldownMs?: number;
 }
 
 export const DEFAULT_CRAWLER_CONFIG: CrawlerConfig = {
@@ -103,10 +108,18 @@ export const DEFAULT_CRAWLER_CONFIG: CrawlerConfig = {
   batchCooldownEvery: 25,
   batchCooldownMs: 15000,
   targetMode: 'full',
+  downloadMinDelayMs: 4000,
+  downloadMaxDelayMs: 8000,
+  downloadBatchCooldownEvery: 15,
+  downloadBatchCooldownMs: 25000,
 };
+
+export type ActiveJobKind = 'none' | 'crawl' | 'download';
 
 export interface CrawlerRuntimeState {
   phase: CrawlerPhase;
+  /** Which workflow owns the worker window ('crawl' or 'download') */
+  activeJob?: ActiveJobKind;
   currentUid: string | null;
   currentTitle: string | null;
   processedInSession: number;
@@ -122,6 +135,7 @@ export interface CrawlerRuntimeState {
 
 export const INITIAL_RUNTIME_STATE: CrawlerRuntimeState = {
   phase: 'IDLE',
+  activeJob: 'none',
   currentUid: null,
   currentTitle: null,
   processedInSession: 0,
@@ -208,6 +222,63 @@ export type TitleSearchLookupOutcome =
   | { outcome: 'CAPTCHA_REQUIRED'; currentUrl: string }
   | { outcome: 'NOT_FOUND'; reason: string };
 
+/** Minimal permanent title <-> CNKI locator entry shared across Main & PDF Download views */
+export interface TitleIndexEntry {
+  /** Primary key: 'cnki:<UPPERCASE_FILENAME>' or 'title:<cleanedTitle>' */
+  key: string;
+  title: string;
+  cnkiFilename: string;
+  cnkiDbcode: string;
+  cnkiDbname: string;
+  lastDetailUrl: string;
+  updatedAt: number;
+}
+
+export interface TitleIndexBackupPayload {
+  version: 1;
+  exportedAt: string;
+  count: number;
+  entries: TitleIndexEntry[];
+}
+
+export interface TitleIndexImportSummary {
+  totalParsed: number;
+  inserted: number;
+  updated: number;
+}
+
+export type DownloadTaskStatus = 'pending' | 'done' | 'not_found' | 'failed';
+
+export interface DownloadTaskRecord {
+  id: string;
+  title: string;
+  status: DownloadTaskStatus;
+  cnkiFilename: string;
+  cnkiDbcode: string;
+  cnkiDbname: string;
+  detailUrl: string;
+  fromIndex: boolean;
+  downloadedFile?: string;
+  errorMsg?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PdfDownloadLocatorMeta {
+  title: string;
+  cnkiFilename: string;
+  cnkiDbcode: string;
+  cnkiDbname: string;
+  detailUrl: string;
+}
+
+export type PdfDownloadTriggerOutcome =
+  | { outcome: 'CLICKED'; pdfUrl?: string; meta: PdfDownloadLocatorMeta }
+  | { outcome: 'NO_PDF'; reason: string; meta: PdfDownloadLocatorMeta }
+  | { outcome: 'CAPTCHA_REQUIRED'; currentUrl: string }
+  | { outcome: 'EXPIRED_OR_INVALID_URL'; reason: string }
+  | { outcome: 'PARSE_ERROR'; reason: string };
+
 export type CrawlerCommandType =
   | 'START'
   | 'PAUSE'
@@ -215,13 +286,17 @@ export type CrawlerCommandType =
   | 'RETRY_FAILED'
   | 'FOCUS_WORKER_WINDOW'
   | 'UPDATE_CONFIG'
-  | 'RECOMPUTE_ALL_STATUS';
+  | 'RECOMPUTE_ALL_STATUS'
+  | 'START_DOWNLOAD'
+  | 'RESUME_DOWNLOAD'
+  | 'RETRY_FAILED_DOWNLOADS';
 
 export type ExtRequest =
   | { type: 'UPSERT_CHECKED_ITEMS'; items: CheckedRowSummary[] }
   | { type: 'UNCHECK_ITEM'; cnkiFilename: string; title: string }
   | { type: 'QUERY_KNOWN_STATUS'; queries: KnownStatusQueryItem[] }
   | { type: 'HARVEST_DETAIL'; uid: string; needReferences?: boolean }
+  | { type: 'TRIGGER_PDF_DOWNLOAD'; taskId: string; targetTitle: string }
   | { type: 'FIND_TITLE_MATCH_IN_SEARCH'; targetTitle: string }
   | { type: 'CRAWLER_COMMAND'; command: CrawlerCommandType; configPatch?: Partial<CrawlerConfig> }
   | { type: 'GET_RUNTIME_SNAPSHOT' };

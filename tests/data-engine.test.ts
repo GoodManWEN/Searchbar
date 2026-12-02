@@ -6,6 +6,7 @@ import {
   importExternalFiles,
   parseExternalText,
 } from '../src/importers';
+import { parseTitleListTxt } from '../src/importers/title-list';
 import {
   buildUid,
   cleanTitleDisplay,
@@ -24,11 +25,21 @@ import type {
 import {
   applyHarvestFailure,
   applyHarvestSuccess,
+  clearDownloadTasks,
   clearPapers,
+  deleteDownloadTask,
   deletePaper,
+  enqueueDownloadTitles,
+  exportTitleIndexBackup,
+  getNextPendingDownloadTask,
   getNextPendingPaper,
   getQueueStats,
+  getTitleIndexCount,
+  importTitleIndexBackupText,
   listAllPapers,
+  listAllTitleIndex,
+  listDownloadTasks,
+  lookupTitleIndex,
   markPaperFetching,
   mergeImportedPapers,
   queryKnownStatuses,
@@ -36,7 +47,9 @@ import {
   removePendingIfPureCheckbox,
   resetDatabaseForTest,
   resetStuckFetchingToPending,
+  retryFailedDownloadTasks,
   retryFailedPapers,
+  updateDownloadTaskResult,
   upsertCheckedSummaries,
 } from '../src/storage/db';
 
@@ -1743,6 +1756,135 @@ describe('DataEngine Core', () => {
       // 3rd pick MUST be pending (PRIO_P1)
       const pick3 = await getNextPendingPaper('full');
       expect(pick3?.uid).toBe('cnki:PRIO_P1');
+    });
+  });
+
+  // =========================================================================
+  // 10. Permanent Shared Title Index, Incremental Backup Merge & PDF Queue
+  // =========================================================================
+  describe('10. Permanent shared title_index, incremental merge backup & PDF download queue', () => {
+    it('parses TXT title lists cleanly (blank lines, numbering, fuzzy dedup)', () => {
+      const txt = [
+        '',
+        '  1. 大语言模型驱动的古籍智能标引框架探析  ',
+        '---',
+        '[2] 大语言模型驱动的古藉智能标引框架探析', // 1-char typo duplicate -> deduped!
+        '',
+        '3、人工智能赋能档案治理的机制研究（一）',
+        '(4) 人工智能赋能档案治理的机制研究（二）', // different ordinal -> kept!
+        '   ',
+      ].join('\r\n');
+
+      const parsed = parseTitleListTxt(txt);
+      expect(parsed).toEqual([
+        '大语言模型驱动的古籍智能标引框架探析',
+        '人工智能赋能档案治理的机制研究（一）',
+        '人工智能赋能档案治理的机制研究（二）',
+      ]);
+    });
+
+    it('auto-populates permanent title_index from checkboxes, survives clearPapers & clearDownloadTasks, and supports incremental teammate JSON merge', async () => {
+      // 1. Check a paper on CNKI search page -> auto-persisted into permanent title_index!
+      await upsertCheckedSummaries(
+        [
+          {
+            title: '数字政府治理中的算法透明度研究',
+            detailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=sig_1',
+            cnkiExportId: 'CJFDLAST2025!DZZW202504002!1!0',
+            cnkiFilename: 'DZZW202504002',
+            cnkiDbname: 'CJFDLAST2025',
+            cnkiDbcode: 'CJFD',
+            authors: ['张三'],
+            source: '电子政务',
+            year: '2025',
+            publishDate: '2025-04-01',
+            citationCount: '5',
+            downloadCount: '200',
+          },
+        ],
+        'full',
+      );
+
+      expect(await getTitleIndexCount()).toBe(1);
+
+      // 2. Clear ALL papers from main task queue -> permanent title_index MUST SURVIVE!
+      await clearPapers('all');
+      expect(await listAllPapers()).toHaveLength(0);
+      expect(await getTitleIndexCount()).toBe(1);
+
+      // Verify NO matchKey field is stored in title_index (computed on the fly!)
+      const entries = await listAllTitleIndex();
+      expect('matchKey' in entries[0]).toBe(false);
+
+      // Fuzzy lookup works on the fly (minor typo)
+      const hit = await lookupTitleIndex('数字政府治理中的算发透明度研究');
+      expect(hit?.cnkiFilename).toBe('DZZW202504002');
+      expect(hit?.cnkiDbcode).toBe('CJFD');
+      expect(hit?.cnkiDbname).toBe('CJFDLAST2025');
+
+      // 3. Enqueue 2 download titles: 1 hits permanent index, 1 needs search
+      const enq = await enqueueDownloadTitles([
+        '数字政府治理中的算法透明度研究',
+        '队友共享的另一篇论文标题',
+      ]);
+      expect(enq).toEqual({ added: 2, skippedDuplicates: 0, matchedIndex: 1 });
+
+      let tasks = await listDownloadTasks();
+      expect(tasks[0].fromIndex).toBe(true);
+      expect(tasks[0].cnkiFilename).toBe('DZZW202504002');
+      expect(tasks[1].fromIndex).toBe(false);
+
+      // 4. Export backup & incrementally merge teammate's backup JSON (updates existing + adds new + backfills pending task!)
+      const backup = await exportTitleIndexBackup();
+      expect(backup.filename).toMatch(/^cnki-title-index-\d{8}-\d{4}\.json$/);
+      expect(JSON.parse(backup.content).count).toBe(1);
+
+      const teammateJson = JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            key: 'cnki:DZZW202504002',
+            title: '数字政府治理中的算法透明度研究',
+            cnkiFilename: 'DZZW202504002',
+            cnkiDbcode: 'CJFD',
+            cnkiDbname: 'CJFDLAST2025',
+            lastDetailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=newer_sig',
+            updatedAt: Date.now() + 5000,
+          },
+          {
+            key: 'cnki:GLSJ202501009',
+            title: '队友共享的另一篇论文标题',
+            cnkiFilename: 'GLSJ202501009',
+            cnkiDbcode: 'CJFD',
+            cnkiDbname: 'CJFDLAST2025',
+            lastDetailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=team_sig',
+            updatedAt: Date.now(),
+          },
+        ],
+      });
+
+      const mergeSummary = await importTitleIndexBackupText(teammateJson);
+      expect(mergeSummary).toEqual({ totalParsed: 2, inserted: 1, updated: 1 });
+      expect(await getTitleIndexCount()).toBe(2);
+
+      // Task #2 was automatically backfilled from teammate's import!
+      tasks = await listDownloadTasks();
+      expect(tasks[1].fromIndex).toBe(true);
+      expect(tasks[1].cnkiFilename).toBe('GLSJ202501009');
+
+      // 5. Status updates, retry failed, delete, clearDownloadTasks (permanent index STILL intact!)
+      const next = await getNextPendingDownloadTask();
+      expect(next?.id).toBe(tasks[0].id);
+      await updateDownloadTaskResult(tasks[0].id, {
+        status: 'failed',
+        errorMsg: '仅支持 CAJ',
+      });
+      const retried = await retryFailedDownloadTasks();
+      expect(retried).toBe(1);
+      await deleteDownloadTask(tasks[1].id);
+      await clearDownloadTasks();
+      expect(await listDownloadTasks()).toHaveLength(0);
+      expect(await getTitleIndexCount()).toBe(2);
     });
   });
 });

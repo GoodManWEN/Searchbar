@@ -123,6 +123,38 @@ input:focus-visible,
   white-space: nowrap;
 }
 
+.sp-nav-switch {
+  appearance: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-blue-border);
+  background-color: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.sp-nav-switch:hover {
+  background-color: #dbeafe;
+  border-color: var(--accent-blue);
+}
+
+.sp-nav-switch--back {
+  border-color: var(--border-strong);
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+.sp-nav-switch--back:hover {
+  background-color: var(--bg-subtle);
+  border-color: #94a3b8;
+}
+
 .sp-header-pills {
   flex-shrink: 0;
   display: inline-flex;
@@ -1484,6 +1516,122 @@ input:focus-visible,
   background-color: var(--accent-blue-soft);
   border-color: var(--accent-blue-border);
   color: var(--accent-blue);
+}
+
+/* PDF Download Page Styles */
+.sp-index-card {
+  padding: 8px 10px;
+}
+
+.sp-index-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-index-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sp-index-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.sp-index-count {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-index-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sp-dl-summary-inline {
+  font-weight: 500;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.sp-dl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.sp-dl-card--done {
+  border-left: 3px solid var(--status-green);
+}
+
+.sp-dl-card--failed {
+  border-left: 3px solid var(--status-red);
+}
+
+.sp-dl-card--not_found {
+  border-left: 3px solid var(--status-amber);
+}
+
+.sp-dl-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.sp-dl-idx {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.sp-dl-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sp-dl-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sp-dl-locator {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.sp-dl-locator--hit {
+  color: var(--accent-blue);
+  font-weight: 500;
+}
+
+.sp-dl-file {
+  font-size: 10.5px;
+  color: var(--status-green);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sp-export-btn--accent:hover:not(:disabled) {

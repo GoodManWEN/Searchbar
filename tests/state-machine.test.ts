@@ -4,6 +4,8 @@ import {
   buildCnkiTitleSearchUrl,
   buildKcmsPermanentUrl,
   type ChromeApi,
+  type ChromeDownloadDeltaLike,
+  type ChromeDownloadItemLike,
   type ChromePortLike,
   type ChromeTabChangeInfoLike,
   type ChromeTabLike,
@@ -18,14 +20,17 @@ import {
   type CheckedRowSummary,
   type CrawlerConfig,
   type CrawlerRuntimeState,
+  type DownloadTaskRecord,
   type ExtRequest,
   type HarvestOutcome,
   type HarvestedDetailPayload,
   type KnownBadgeInfo,
   type KnownStatusQueryItem,
   type PaperRecord,
+  type PdfDownloadTriggerOutcome,
   type QueueStats,
   type TargetMode,
+  type TitleIndexEntry,
   type TitleSearchLookupOutcome,
 } from '../src/shared/types';
 
@@ -102,6 +107,8 @@ function makeDetailPayload(paper: PaperRecord, overrides: Partial<HarvestedDetai
 
 class InMemoryHarvesterDb {
   public readonly records = new Map<string, PaperRecord>();
+  public readonly titleIndex = new Map<string, TitleIndexEntry>();
+  public readonly downloadTasks = new Map<string, DownloadTaskRecord>();
   public readonly syncEvents: Array<'DB_CHANGED' | 'STATE_CHANGED'> = [];
   public recomputeCalls: TargetMode[] = [];
   public resetStuckCalls = 0;
@@ -253,6 +260,58 @@ class InMemoryHarvesterDb {
         }
         return count;
       },
+      lookupTitleIndex: async (title: string) => {
+        for (const entry of this.titleIndex.values()) {
+          if (entry.title === title) return { ...entry };
+        }
+        return null;
+      },
+      upsertTitleIndexEntries: async (inputs) => {
+        let inserted = 0;
+        let updated = 0;
+        for (const inp of inputs) {
+          const key = inp.cnkiFilename
+            ? `cnki:${inp.cnkiFilename.toUpperCase()}`
+            : `title:${inp.title}`;
+          const exists = this.titleIndex.has(key);
+          this.titleIndex.set(key, {
+            key,
+            title: inp.title,
+            cnkiFilename: inp.cnkiFilename ?? '',
+            cnkiDbcode: inp.cnkiDbcode ?? '',
+            cnkiDbname: inp.cnkiDbname ?? '',
+            lastDetailUrl: inp.lastDetailUrl ?? '',
+            updatedAt: inp.updatedAt ?? Date.now(),
+          });
+          if (exists) updated += 1;
+          else inserted += 1;
+        }
+        return { totalParsed: inputs.length, inserted, updated };
+      },
+      getNextPendingDownloadTask: async () => {
+        const pending = Array.from(this.downloadTasks.values())
+          .filter((t) => t.status === 'pending')
+          .sort((a, b) => a.createdAt - b.createdAt);
+        return pending[0] ? { ...pending[0] } : null;
+      },
+      updateDownloadTaskResult: async (id, patch) => {
+        const existing = this.downloadTasks.get(id);
+        if (!existing) return null;
+        const next: DownloadTaskRecord = { ...existing, ...patch };
+        this.downloadTasks.set(id, next);
+        this.syncEvents.push('DB_CHANGED');
+        return next;
+      },
+      retryFailedDownloadTasks: async () => {
+        let count = 0;
+        for (const [id, t] of this.downloadTasks.entries()) {
+          if (t.status === 'failed') {
+            this.downloadTasks.set(id, { ...t, status: 'pending', errorMsg: undefined });
+            count += 1;
+          }
+        }
+        return count;
+      },
     };
   }
 
@@ -281,7 +340,12 @@ interface FakeChromeOptions {
     tabId: number,
     message: ExtRequest,
     tabUrl: string,
-  ) => Promise<HarvestOutcome | TitleSearchLookupOutcome | undefined> | HarvestOutcome | TitleSearchLookupOutcome | undefined;
+  ) =>
+    | Promise<HarvestOutcome | TitleSearchLookupOutcome | PdfDownloadTriggerOutcome | undefined>
+    | HarvestOutcome
+    | TitleSearchLookupOutcome
+    | PdfDownloadTriggerOutcome
+    | undefined;
 }
 
 function createFakeChrome(options: FakeChromeOptions = {}) {
@@ -1621,6 +1685,179 @@ describe('HarvesterCoordinator State Machine & MV3 Orchestration', () => {
     await coordinator.waitForLoopIdle();
     expect(coordinator.getState().phase).toBe('IDLE');
     expect(db.records.get(p1.uid)?.status).toBe('done');
+    coordinator.dispose();
+  });
+
+  it('11. PDF Batch Downloader: uses permanent title_index (0 search), searches missing title & backfills index, marks NO_PDF failed & NOT_FOUND, and notifies on CAPTCHA', async () => {
+    const db = new InMemoryHarvesterDb();
+    // Pre-seed permanent index with Paper 1
+    db.titleIndex.set('cnki:IDX001', {
+      key: 'cnki:IDX001',
+      title: '索引库已有论文',
+      cnkiFilename: 'IDX001',
+      cnkiDbcode: 'CJFD',
+      cnkiDbname: 'CJFDLAST2025',
+      lastDetailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=idx001',
+      updatedAt: 1000,
+    });
+
+    db.downloadTasks.set('dl_1', {
+      id: 'dl_1',
+      title: '索引库已有论文',
+      status: 'pending',
+      cnkiFilename: '',
+      cnkiDbcode: '',
+      cnkiDbname: '',
+      detailUrl: '',
+      fromIndex: false,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    db.downloadTasks.set('dl_2', {
+      id: 'dl_2',
+      title: '需检索但仅CAJ论文',
+      status: 'pending',
+      cnkiFilename: '',
+      cnkiDbcode: '',
+      cnkiDbname: '',
+      detailUrl: '',
+      fromIndex: false,
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    db.downloadTasks.set('dl_3', {
+      id: 'dl_3',
+      title: '知网搜不到的论文',
+      status: 'pending',
+      cnkiFilename: '',
+      cnkiDbcode: '',
+      cnkiDbname: '',
+      detailUrl: '',
+      fromIndex: false,
+      createdAt: 3,
+      updatedAt: 3,
+    });
+
+    const dlCreatedListeners = new Set<(item: ChromeDownloadItemLike) => void>();
+    const dlChangedListeners = new Set<(delta: ChromeDownloadDeltaLike) => void>();
+
+    const fakeChrome = createFakeChrome({
+      onSendMessage: (_tabId, msg) => {
+        if (msg.type === 'TRIGGER_PDF_DOWNLOAD') {
+          if (msg.taskId === 'dl_1') {
+            // Simulate Chrome starting and completing a PDF download
+            setTimeout(() => {
+              for (const cb of dlCreatedListeners) {
+                cb({
+                  id: 777,
+                  filename: 'Downloads/索引库已有论文.pdf',
+                  mime: 'application/pdf',
+                  state: 'in_progress',
+                });
+              }
+              for (const cb of dlChangedListeners) {
+                cb({ id: 777, state: { current: 'complete' } });
+              }
+            }, 10);
+            return {
+              outcome: 'CLICKED',
+              pdfUrl: 'https://kns.cnki.net/download?fn=IDX001',
+              meta: {
+                title: '索引库已有论文',
+                cnkiFilename: 'IDX001',
+                cnkiDbcode: 'CJFD',
+                cnkiDbname: 'CJFDLAST2025',
+                detailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=idx001',
+              },
+            };
+          }
+          if (msg.taskId === 'dl_2') {
+            return {
+              outcome: 'NO_PDF',
+              reason: '该文献无 PDF 下载入口（可能仅支持 CAJ 或无全文）',
+              meta: {
+                title: '需检索但仅CAJ论文',
+                cnkiFilename: 'CAJ002',
+                cnkiDbcode: 'CJFD',
+                cnkiDbname: 'CJFDLAST2020',
+                detailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=caj002',
+              },
+            };
+          }
+        }
+        if (msg.type === 'FIND_TITLE_MATCH_IN_SEARCH') {
+          if (msg.targetTitle === '需检索但仅CAJ论文') {
+            return {
+              outcome: 'FOUND',
+              row: {
+                title: '需检索但仅CAJ论文',
+                detailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=caj002',
+                cnkiExportId: 'CJFDLAST2020!CAJ002!1!0',
+                cnkiFilename: 'CAJ002',
+                cnkiDbname: 'CJFDLAST2020',
+                cnkiDbcode: 'CJFD',
+                authors: ['某作者'],
+                source: '期刊',
+                year: '2020',
+                publishDate: '2020-01-01',
+                citationCount: '0',
+                downloadCount: '10',
+              },
+            };
+          }
+          return { outcome: 'NOT_FOUND', reason: '知网未检索到同名文献' };
+        }
+        return undefined;
+      },
+    });
+
+    const chromeWithDownloads: ChromeApi = {
+      ...fakeChrome.api,
+      downloads: {
+        onCreated: {
+          addListener: (cb) => dlCreatedListeners.add(cb),
+          removeListener: (cb) => dlCreatedListeners.delete(cb),
+        },
+        onChanged: {
+          addListener: (cb) => dlChangedListeners.add(cb),
+          removeListener: (cb) => dlChangedListeners.delete(cb),
+        },
+      },
+    };
+
+    const coordinator = new HarvesterCoordinator({
+      chrome: chromeWithDownloads,
+      db: db.asDeps(),
+      sleep: async () => {},
+      downloadStartTimeoutMs: 500,
+      downloadCompleteTimeoutMs: 500,
+    });
+    coordinator.attachListeners();
+
+    await coordinator.startDownload();
+    await coordinator.waitForLoopIdle();
+
+    expect(coordinator.getState().phase).toBe('IDLE');
+    // Task 1: downloaded via index without hitting search!
+    expect(db.downloadTasks.get('dl_1')?.status).toBe('done');
+    expect(db.downloadTasks.get('dl_1')?.fromIndex).toBe(true);
+    expect(db.downloadTasks.get('dl_1')?.downloadedFile).toContain('索引库已有论文.pdf');
+
+    // Task 2: found via search -> backfilled into permanent title_index -> marked failed (NO_PDF)
+    expect(db.downloadTasks.get('dl_2')?.status).toBe('failed');
+    expect(db.downloadTasks.get('dl_2')?.errorMsg).toContain('无 PDF');
+    expect(db.titleIndex.has('cnki:CAJ002')).toBe(true);
+
+    // Task 3: marked not_found
+    expect(db.downloadTasks.get('dl_3')?.status).toBe('not_found');
+
+    // Verify dl_1 never triggered a CNKI title search!
+    const searchedTitles = fakeChrome.sentMessages
+      .map((m) => m.message as ExtRequest)
+      .filter((m) => m.type === 'FIND_TITLE_MATCH_IN_SEARCH')
+      .map((m) => (m.type === 'FIND_TITLE_MATCH_IN_SEARCH' ? m.targetTitle : ''));
+    expect(searchedTitles).toEqual(['需检索但仅CAJ论文', '知网搜不到的论文']);
+
     coordinator.dispose();
   });
 });

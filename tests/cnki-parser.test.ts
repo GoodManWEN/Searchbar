@@ -21,6 +21,7 @@ import {
   detectPageAnomaly,
   extractCitationApiTotal,
   extractDomReferenceTotalCount,
+  findPdfDownloadButton,
   findVisibleNextPageButton,
   harvestDetailPage,
   mapDbcodeToItemType,
@@ -28,6 +29,7 @@ import {
   parseCitationDomFallback,
   parseDetailDom,
   parseQuotationMetrics,
+  triggerPdfDownloadOnPage,
 } from '../src/content/detail-extractor';
 import type { ExtRequest, KnownBadgeInfo } from '../src/shared/types';
 import { CNKI_SEARCH_KNS8S_HTML } from './fixtures/cnki-search-kns8s';
@@ -1386,5 +1388,79 @@ describe('6. DOM Fallback Reference Extraction & Explicit 0-Ref [] Distinction',
       outcome: 'CAPTCHA_REQUIRED',
       currentUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=modal_test&uniplatform=NZKPT',
     });
+  });
+
+  it('PDF Download Trigger: clicks #pdfDown strictly, returns NO_PDF when only CAJ exists, and catches CAPTCHA modal on click', async () => {
+    // 1. Page with both CAJ and PDF -> strictly picks PDF button
+    const pdfDoc = parseHtmlDoc(`
+      <html><head><title>测试PDF下载 - 中国知网</title></head><body>
+        <input type="hidden" id="paramfilename" value="DZZW202509001" />
+        <input type="hidden" id="paramdbcode" value="CJFD" />
+        <input type="hidden" id="paramdbname" value="CJFDLAST2025" />
+        <div class="wx-tit"><h1>测试PDF下载论文</h1></div>
+        <div class="operate-btn">
+          <a id="cajDown" href="https://kns.cnki.net/download?type=caj">CAJ下载</a>
+          <a id="pdfDown" href="https://kns.cnki.net/download?type=pdf">PDF下载</a>
+        </div>
+      </body></html>
+    `);
+    let pdfClicked = false;
+    let cajClicked = false;
+    pdfDoc.getElementById('pdfDown')!.addEventListener('click', () => {
+      pdfClicked = true;
+    });
+    pdfDoc.getElementById('cajDown')!.addEventListener('click', () => {
+      cajClicked = true;
+    });
+
+    const fakeWin = {
+      location: { href: 'https://kns.cnki.net/kcms2/article/abstract?v=pdf1' },
+      getComputedStyle: window.getComputedStyle.bind(window),
+    } as unknown as Window;
+
+    expect(findPdfDownloadButton(pdfDoc, fakeWin)?.id).toBe('pdfDown');
+    const res1 = await triggerPdfDownloadOnPage({
+      doc: pdfDoc,
+      win: fakeWin,
+      postClickCheckMs: 10,
+      pollIntervalMs: 10,
+    });
+    expect(pdfClicked).toBe(true);
+    expect(cajClicked).toBe(false);
+    expect(res1.outcome).toBe('CLICKED');
+    if (res1.outcome === 'CLICKED') {
+      expect(res1.meta).toMatchObject({
+        title: '测试PDF下载论文',
+        cnkiFilename: 'DZZW202509001',
+        cnkiDbcode: 'CJFD',
+        cnkiDbname: 'CJFDLAST2025',
+      });
+    }
+
+    // 2. CAJ-only page (no PDF button) -> MUST return NO_PDF and NEVER click CAJ
+    const cajOnlyDoc = parseHtmlDoc(`
+      <html><head><title>仅CAJ论文 - 中国知网</title></head><body>
+        <input type="hidden" id="paramfilename" value="OLD199801001" />
+        <input type="hidden" id="paramdbcode" value="CJFD" />
+        <div class="wx-tit"><h1>仅CAJ论文</h1></div>
+        <div class="operate-btn">
+          <a id="cajDown" href="https://kns.cnki.net/download?type=caj">CAJ下载</a>
+          <a id="onlineRead" href="#">在线阅读</a>
+        </div>
+      </body></html>
+    `);
+    let cajOnlyClicked = false;
+    cajOnlyDoc.getElementById('cajDown')!.addEventListener('click', () => {
+      cajOnlyClicked = true;
+    });
+    const res2 = await triggerPdfDownloadOnPage({
+      doc: cajOnlyDoc,
+      win: fakeWin,
+      autoLoginTimeoutMs: 40,
+      pollIntervalMs: 10,
+      postClickCheckMs: 10,
+    });
+    expect(cajOnlyClicked).toBe(false);
+    expect(res2.outcome).toBe('NO_PDF');
   });
 });

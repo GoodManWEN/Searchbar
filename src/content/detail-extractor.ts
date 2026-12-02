@@ -10,6 +10,7 @@ import type {
   ExtRequest,
   HarvestedDetailPayload,
   HarvestOutcome,
+  PdfDownloadTriggerOutcome,
   ReferenceItem,
 } from '../shared/types';
 
@@ -2383,6 +2384,164 @@ export async function harvestDetailPage(options?: HarvestOptions): Promise<Harve
   return { outcome: 'SUCCESS', detail };
 }
 
+const PDF_BTN_EXPLICIT_SELECTOR = [
+  'a#pdfDown',
+  '#pdfDown',
+  'a.btn-dlpdf',
+  'li.btn-dlpdf > a',
+  'a[name="pdfDown"]',
+  '.operate-btn a[id*="pdf" i]',
+  '.operate-left a[id*="pdf" i]',
+  '#DownLoadParts a[id*="pdf" i]',
+].join(', ');
+
+const PDF_BTN_TEXT_RE = /^(?:整本\s*)?pdf\s*下载$|^下载\s*pdf$/i;
+const NON_PDF_BTN_RE = /caj|分章|试读|在线阅读|html|epub|手机阅读/i;
+
+/**
+ * Locate the CNKI PDF download button strictly (never matches CAJ / HTML / online-read buttons).
+ */
+export function findPdfDownloadButton(
+  doc: Document = document,
+  win: Window = window,
+): HTMLElement | null {
+  const explicit = Array.from(
+    doc.querySelectorAll<HTMLElement>(PDF_BTN_EXPLICIT_SELECTOR),
+  );
+  for (const el of explicit) {
+    if (!isElementVisible(el, win) || isButtonDisabled(el)) continue;
+    const txt = cleanText(el.textContent);
+    if (txt && NON_PDF_BTN_RE.test(txt)) continue;
+    return el;
+  }
+
+  const scopes = Array.from(
+    doc.querySelectorAll<HTMLElement>(
+      '.operate-btn, .operate-left, #DownLoadParts, .download-btns, .btn-dl, .brief, .doc-top',
+    ),
+  );
+  const candidates =
+    scopes.length > 0
+      ? scopes.flatMap((s) => Array.from(s.querySelectorAll<HTMLElement>('a, button')))
+      : Array.from(doc.querySelectorAll<HTMLElement>('a, button'));
+
+  for (const el of candidates) {
+    if (!isElementVisible(el, win) || isButtonDisabled(el)) continue;
+    const txt = cleanText(el.textContent);
+    if (!txt || NON_PDF_BTN_RE.test(txt)) continue;
+    if (PDF_BTN_TEXT_RE.test(txt)) {
+      return el;
+    }
+  }
+
+  return null;
+}
+
+export interface PdfDownloadTriggerOptions {
+  doc?: Document;
+  win?: Window;
+  autoLoginTimeoutMs?: number;
+  pollIntervalMs?: number;
+  postClickCheckMs?: number;
+}
+
+/**
+ * Wait for detail DOM readiness, extract permanent CNKI locator triple, and click the PDF button.
+ * Returns NO_PDF when only CAJ / online reading is available.
+ */
+export async function triggerPdfDownloadOnPage(
+  options?: PdfDownloadTriggerOptions,
+): Promise<PdfDownloadTriggerOutcome> {
+  const doc = options?.doc ?? document;
+  const win = options?.win ?? window;
+  const autoLoginTimeoutMs = options?.autoLoginTimeoutMs ?? 6000;
+  const pollIntervalMs = options?.pollIntervalMs ?? 200;
+  const postClickCheckMs = options?.postClickCheckMs ?? 450;
+
+  const getUrl = (): string => win.location?.href || '';
+
+  let anomaly = detectPageAnomaly(doc, getUrl(), win);
+  if (anomaly === 'CAPTCHA') {
+    return { outcome: 'CAPTCHA_REQUIRED', currentUrl: getUrl() };
+  }
+
+  const deadline = Date.now() + autoLoginTimeoutMs;
+  while (
+    (anomaly === 'AUTO_LOGIN' || !doc.querySelector('.wx-tit, .main-scholar')) &&
+    Date.now() < deadline
+  ) {
+    if (anomaly === 'EXPIRED') {
+      return { outcome: 'EXPIRED_OR_INVALID_URL', reason: '页面提示暂无数据或链接已失效' };
+    }
+    await sleep(pollIntervalMs);
+    anomaly = detectPageAnomaly(doc, getUrl(), win);
+    if (anomaly === 'CAPTCHA') {
+      return { outcome: 'CAPTCHA_REQUIRED', currentUrl: getUrl() };
+    }
+    if (anomaly === 'OK' && doc.querySelector('.wx-tit, .main-scholar')) {
+      break;
+    }
+  }
+
+  anomaly = detectPageAnomaly(doc, getUrl(), win);
+  if (anomaly === 'CAPTCHA') {
+    return { outcome: 'CAPTCHA_REQUIRED', currentUrl: getUrl() };
+  }
+  if (anomaly === 'EXPIRED') {
+    return { outcome: 'EXPIRED_OR_INVALID_URL', reason: '页面提示暂无数据或链接已失效' };
+  }
+  if (!doc.querySelector('.wx-tit, .main-scholar')) {
+    return { outcome: 'PARSE_ERROR', reason: '未检测到正文标题节点(.wx-tit/.main-scholar)' };
+  }
+
+  const parsed = parseDetailDom(doc, getUrl());
+  const meta = {
+    title: parsed.title,
+    cnkiFilename: parsed.cnkiFilename,
+    cnkiDbcode: parsed.cnkiDbcode,
+    cnkiDbname: parsed.cnkiDbname,
+    detailUrl: getUrl(),
+  };
+
+  // Allow up to 1.5s for CNKI download action bar to finish rendering if needed
+  let pdfBtn = findPdfDownloadButton(doc, win);
+  if (!pdfBtn) {
+    const btnDeadline = Date.now() + Math.min(1500, autoLoginTimeoutMs);
+    while (!pdfBtn && Date.now() < btnDeadline) {
+      await sleep(pollIntervalMs);
+      if (detectPageAnomaly(doc, getUrl(), win) === 'CAPTCHA') {
+        return { outcome: 'CAPTCHA_REQUIRED', currentUrl: getUrl() };
+      }
+      pdfBtn = findPdfDownloadButton(doc, win);
+    }
+  }
+
+  if (!pdfBtn) {
+    return {
+      outcome: 'NO_PDF',
+      reason: '该文献无 PDF 下载入口（可能仅支持 CAJ 或无全文）',
+      meta,
+    };
+  }
+
+  const rawHref = (pdfBtn.getAttribute('href') || '').trim();
+  const pdfUrl =
+    rawHref && !/^javascript:/i.test(rawHref) && rawHref !== '#'
+      ? rawHref.startsWith('//')
+        ? `https:${rawHref}`
+        : rawHref
+      : undefined;
+
+  pdfBtn.click();
+  await sleep(postClickCheckMs);
+
+  if (detectPageAnomaly(doc, getUrl(), win) === 'CAPTCHA') {
+    return { outcome: 'CAPTCHA_REQUIRED', currentUrl: getUrl() };
+  }
+
+  return { outcome: 'CLICKED', pdfUrl, meta };
+}
+
 export interface DetailExtractorInitOptions {
   doc?: Document;
   win?: Window;
@@ -2429,6 +2588,17 @@ export function initDetailExtractor(options?: DetailExtractorInitOptions): () =>
               outcome: 'PARSE_ERROR',
               reason: err instanceof Error ? err.message : String(err),
             } satisfies HarvestOutcome),
+        );
+        return true;
+      }
+      if (message && message.type === 'TRIGGER_PDF_DOWNLOAD') {
+        void triggerPdfDownloadOnPage({ doc, win }).then(
+          (outcome) => sendResponse(outcome),
+          (err) =>
+            sendResponse({
+              outcome: 'PARSE_ERROR',
+              reason: err instanceof Error ? err.message : String(err),
+            } satisfies PdfDownloadTriggerOutcome),
         );
         return true;
       }

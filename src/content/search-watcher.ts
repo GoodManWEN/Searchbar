@@ -159,6 +159,16 @@ export function extractRowSummary(
 
   const checkbox = tr.querySelector<HTMLInputElement>(ROW_CHECKBOX_SELECTOR);
   const cnkiExportId = checkbox?.value?.trim() || '';
+  // Parse fallback triple from CNKI checkbox export value: "CJFDLAST2024!JSJX202403012!1!0"
+  let exportDbname = '';
+  let exportFilename = '';
+  if (cnkiExportId.includes('!')) {
+    const parts = cnkiExportId.split('!');
+    if (parts.length >= 2) {
+      exportDbname = parts[0].trim();
+      exportFilename = parts[1].trim();
+    }
+  }
 
   const rawHref = titleLink.getAttribute('href') || '';
   const detailUrl = resolveDetailUrl(rawHref, origin);
@@ -167,8 +177,8 @@ export function extractRowSummary(
   const dbnameEl = metaEl?.dataset.dbname ? metaEl : tr.querySelector<HTMLElement>('[data-dbname]');
   const urlParams = extractUrlParams(detailUrl);
 
-  const cnkiFilename = metaEl?.dataset.filename?.trim() || urlParams.filename || '';
-  const cnkiDbname = dbnameEl?.dataset.dbname?.trim() || urlParams.dbname || '';
+  const cnkiFilename = metaEl?.dataset.filename?.trim() || urlParams.filename || exportFilename || '';
+  const cnkiDbname = dbnameEl?.dataset.dbname?.trim() || urlParams.dbname || exportDbname || '';
   const cnkiDbcode = cnkiDbname
     ? cnkiDbname.slice(0, 4).toUpperCase()
     : metaEl?.dataset.dbcode?.trim().toUpperCase() || urlParams.dbcode || '';
